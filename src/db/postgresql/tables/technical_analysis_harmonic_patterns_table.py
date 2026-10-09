@@ -45,6 +45,10 @@ class TechnicalAnalysisHarmonicPatternsTable(AbstractTable):
     # to jedna formacja. X (ABCD) i D (ABC) mogą być NULL - stąd COALESCE.
     POINTS_KEY = ("asset_id, interval, COALESCE(x_point_timestamp, -1), a_point_timestamp, "
                   "b_point_timestamp, c_point_timestamp, COALESCE(d_point_timestamp, -1)")
+    # To samo z aliasem tabeli - do JOIN-ów z unnest(...) AS k(asset_id, interval, ...), gdzie gołe
+    # asset_id/interval są niejednoznaczne. ON CONFLICT musi dostać POINTS_KEY bez aliasu (= indeks).
+    POINTS_KEY_T = ("t.asset_id, t.interval, COALESCE(t.x_point_timestamp, -1), t.a_point_timestamp, "
+                    "t.b_point_timestamp, t.c_point_timestamp, COALESCE(t.d_point_timestamp, -1)")
 
     @staticmethod
     def points_key(p: Dict[str, Any]) -> Tuple:
@@ -85,7 +89,7 @@ class TechnicalAnalysisHarmonicPatternsTable(AbstractTable):
             FROM technical_analysis_harmonic_patterns t
             JOIN unnest($1::int[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
                  AS k(asset_id, interval, x, a, b, c, d)
-              ON ({self.POINTS_KEY}) = (k.asset_id, k.interval, k.x, k.a, k.b, k.c, k.d)""",  # nosemgrep: stała
+              ON ({self.POINTS_KEY_T}) = (k.asset_id, k.interval, k.x, k.a, k.b, k.c, k.d)""",  # nosemgrep: stała
             *[list(c) for c in cols],
         )
         out = {}
