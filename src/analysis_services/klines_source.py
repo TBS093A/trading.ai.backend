@@ -20,6 +20,12 @@ class ResolvedAsset:
         return f"{self.asset['asset']}/{self.asset['quote']}"
 
 
+def supports_interval(api: Any, interval: str) -> bool:
+    """Klient może zawęzić interwały (Yahoo: yfinance nie zna np. 4h / 3d) - pozostali obsługują wszystkie."""
+    check = getattr(type(api), 'supports_interval', None)
+    return check is None or bool(check(interval))
+
+
 class KlinesSource:
     def __init__(self, api_facade, factory):
         self.api_facade = api_facade
@@ -51,6 +57,10 @@ class KlinesSource:
     def fetch_range(self, resolved: ResolvedAsset, interval: str, start: int, end: int) -> List[Dict[str, Any]]:
         """Wszystkie świece z [start, end] z giełdy assetu (stronicowanie w obie strony)."""
         self.require_api(resolved)
+        if not supports_interval(resolved.api, interval):
+            logger.info(f"{resolved.api.__class__.__name__} nie obsługuje interwału {interval} - "
+                        f"pomijam {resolved.symbol}")
+            return []
         return harmonic_scan.fetch_klines_range(
             resolved.api._get_klines, resolved.asset['asset'], resolved.asset['quote'], interval, start, end
         )
@@ -65,6 +75,9 @@ class KlinesSource:
         ]
         for api in candidates:
             name = api.__class__.__name__
+            if not supports_interval(api, interval):
+                logger.info(f"{name} nie obsługuje interwału {interval} - pomijam dla {resolved.symbol}")
+                continue
             try:
                 klines = api._get_klines(
                     base_currency=resolved.asset['asset'], quote_currency=resolved.asset['quote'],

@@ -781,7 +781,38 @@ class YahooFinanceAPI(AbstractAPI):
     _INTERVAL_MAP = {
         "1w": "1wk",
         "1M": "1mo",
+        "3M": "3mo",
     }
+
+    # Interwały, które yfinance przyjmuje (Ticker.history). Pozostałe (4h, 3d, 12h, 1Y, ...)
+    # yfinance odrzuca z logiem ERROR "Invalid input - interval=..." i pustą historią.
+    _YF_INTERVALS = frozenset({
+        "1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d", "5d", "1wk", "1mo", "3mo",
+    })
+
+    # Intraday: yfinance zwraca dane tylko z ostatnich N dni (np. 1h - 730), a dla starszego
+    # `start` nic ("1h data not available ... must be within the last 730 days").
+    _INTRADAY_MAX_DAYS = {
+        "1m": 30, "2m": 60, "5m": 60, "15m": 60, "30m": 60, "90m": 60, "60m": 730, "1h": 730,
+    }
+    # Zapas na zaokrąglenie `start` do daty i strefę czasową giełdy po stronie yfinance.
+    _INTRADAY_MARGIN_DAYS = 2
+
+    @classmethod
+    def supports_interval(cls, interval: str) -> bool:
+        return cls._INTERVAL_MAP.get(interval, interval) in cls._YF_INTERVALS
+
+    @classmethod
+    def intraday_horizon_ms(cls, interval: str, now_ms: int) -> Optional[int]:
+        """Najstarszy open_time, o który można zapytać yfinance dla interwału (None = bez limitu)."""
+        max_days = cls._INTRADAY_MAX_DAYS.get(cls._INTERVAL_MAP.get(interval, interval))
+        if max_days is None:
+            return None
+        return now_ms - (max_days - cls._INTRADAY_MARGIN_DAYS) * 86_400_000
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
 
     @staticmethod
     def _default_period_for_interval(interval: str) -> str:
@@ -814,8 +845,23 @@ class YahooFinanceAPI(AbstractAPI):
         base_currency to bezpośredni ticker YF (np. AAPL, 7203.T,
         PKN.WA, GC=F, EURUSD=X).
         """
+        symbol = base_currency
+        if not self.supports_interval(interval):
+            logger.info(f"Yahoo Finance: interwał {interval} nieobsługiwany przez yfinance - pomijam {symbol}")
+            return []
+
+        horizon = self.intraday_horizon_ms(interval, self._now_ms())
+        if horizon is not None:
+            if end_time and end_time < horizon:
+                logger.info(f"Yahoo Finance: {symbol} [{interval}] zakres starszy niż limit yfinance - brak danych")
+                return []
+            if start_time and start_time < horizon:
+                # Tyle świec, ile yfinance jeszcze trzyma, zamiast pustej odpowiedzi.
+                logger.info(f"Yahoo Finance: {symbol} [{interval}] start przycięty do limitu yfinance "
+                            f"({self._INTRADAY_MAX_DAYS[self._INTERVAL_MAP.get(interval, interval)]} dni)")
+                start_time = horizon
+
         try:
-            symbol = base_currency
             ticker = yf.Ticker(symbol)
             yf_interval = self._INTERVAL_MAP.get(interval, interval)
             kwargs: dict = {"interval": yf_interval}

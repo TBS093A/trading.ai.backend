@@ -233,7 +233,11 @@ def track_harmonic_setups_task(self, asset_id: int, interval: str, candles: int 
         TechnicalAnalysis().track_harmonic_setups,
         asset_id=asset_id, interval=interval, candles=candles, source=source,
     )
-    return {'success': True, 'task_id': self.request.id, 'asset_id': asset_id, 'interval': interval,
+    # Brak świec = nic nie policzono (np. Yahoo bez historii) - widoczne w wyniku, nie "success".
+    success = not (isinstance(result, dict) and result.get('no_klines'))
+    if not success:
+        logger.warning(f"track_harmonic_setups asset={asset_id} interval={interval} source={source}: 0 świec")
+    return {'success': success, 'task_id': self.request.id, 'asset_id': asset_id, 'interval': interval,
             'result': result, 'duration': str(datetime.now() - start)}
 
 
