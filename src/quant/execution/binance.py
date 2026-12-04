@@ -73,6 +73,8 @@ class BinanceVenue:
             state = await self.ex.place(row, rules)
         if state.filled_qty <= 0:
             raise FillError(f"{order.symbol}: market order {order.client_order_id} not filled ({state.status})")
+        if not state.avg_price > 0:      # the adapter guarantees a price (PriceUnavailable); never book a 0
+            raise FillError(f"{order.symbol}: market order {order.client_order_id} filled without a price")
         fee = await self.ex.commission(order.symbol, state.fill_order_id)
         if fee is None:
             fee = state.filled_qty * state.avg_price * self.settings.fee_pct / 100.0
