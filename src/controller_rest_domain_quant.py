@@ -1,5 +1,13 @@
 """
-REST API Controller - quant (docs/design/quant-formula-engine.md), faza F0: dane rynkowe.
+REST API Controller - quant (docs/design/quant-formula-engine.md).
+
+F1 - DSL wzorów:
+GET  /quant/dsl                  specyfikacja DSL-a z rejestru operatorów: zmienne, operatory, okna,
+                                 limity, semantyka (to samo dostanie LLM w prompcie).
+POST /quant/formulas/validate    {"formula": "..."} -> postać kanoniczna, fingerprint, warmup i złożoność,
+                                 albo błąd z pozycją w tekście. Niczego nie zapisuje (edytor na froncie).
+
+F0 - dane rynkowe:
 
 GET  /quant/market-data/status   stan danych per kontrakt: status na giełdzie, czy śledzony, pierwsza
                                  i ostatnia świeca 1h, liczba świec, ostatni funding.
@@ -16,11 +24,12 @@ import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 
 from .auth import AuthUser, require_admin, require_auth
 from .db.database_facade import DatabaseFacade
 from .db.postgresql.database_postgresql import DatabasePostgreSQL
-from .quant import wiring
+from .quant import formula, wiring
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +63,24 @@ def _enqueue(task_name: str) -> str:
     task = {"sync": quant_tasks.quant_market_data_sync_task,
             "universe": quant_tasks.quant_universe_rebuild_task}[task_name]
     return task.apply_async(queue="sync_queue").id
+
+
+class FormulaIn(BaseModel):
+    formula: str = Field(..., max_length=formula.spec.MAX_FORMULA_LENGTH)
+
+
+@router.get("/dsl")
+async def dsl():
+    return formula.dsl_spec()
+
+
+@router.post("/formulas/validate")
+async def validate_formula(body: FormulaIn):
+    try:
+        compiled = formula.compile_formula(body.formula)
+    except formula.FormulaError as e:
+        return {"valid": False, "error": e.as_dict()}
+    return {"valid": True, **compiled.as_dict()}
 
 
 @router.get("/market-data/status")

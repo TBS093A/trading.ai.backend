@@ -200,10 +200,20 @@ z chwili rebalansu.
 - AST jako niemutowalne dataclassy. **Kanoniczna postać**: posortowane argumenty operacji przemiennych,
   znormalizowane stałe. `sha256` postaci kanonicznej daje `formula_hash`, który służy do deduplikacji.
   Dzięki temu `rank(a) + rank(b)` i `rank(b) + rank(a)` to ten sam wzór.
-- Ewaluator: numpy, wektorowo po całym panelu; operacje `ts_*` przez `numpy.lib.stride_tricks`
-  lub kumulatywne sumy. Wynik ma być deterministyczny bit w bit (stała kolejność, `float64`).
-- Cache poddrzew: wiele kandydatów dzieli fragmenty (`ts_std(returns, 24)`), więc memoizacja po hashu
-  poddrzewa w ramach jednego przebiegu backtestów.
+- Ewaluator: numpy, wektorowo po całym panelu, deterministyczny bit w bit (`float64`). Każde okno liczone
+  jest niezależnie, więc wartość w wierszu *t* **nie zależy od początku panelu** (backtest i produkcja
+  liczą to samo); dlatego bez kumulatywnych sum, które by od niego zależały.
+  - Średnie, sumy, min i max to redukcje na widoku okien (`sliding_window_view`), bez kopii.
+  - Std, z-score, skośność, kowariancja i korelacja liczone są z momentów kroczących (x, x², x³, xy).
+  - `ts_rank`, `ts_argmax`/`ts_argmin` i średnie ważone liczone są pętlą po przesunięciach.
+  - Pamięć to O(T×N) nawet dla okna 720.
+  - Wydajność na 3 latach × 60 kontraktów (26k × 60): typowy wzór ok. 2 s, najcięższy `ts_rank(x, 720)` ok. 5 s.
+- `ema(x, d)` to EMA z `alpha = 2/(d+1)` **obcięta do 3d świec** (wagi znormalizowane). Pełna EMA
+  rekurencyjna ma nieskończoną pamięć, więc zależałaby od początku panelu.
+- Okno 1 jest dozwolone tylko dla `delay`, `delta` i `ema`; pozostałe `ts_*` wymagają `d ≥ 2`.
+- Komunikaty błędów są po angielsku (trafiają do LLM-a i na front), błędy składni mają pozycję w tekście.
+- Cache poddrzew: wiele kandydatów dzieli fragmenty (`ts_std(returns, 24)`), więc memoizacja po tekście
+  poddrzewa w ramach jednego panelu (słownik współdzielony między wzorami).
 
 Przykład poprawnego wzoru:
 
