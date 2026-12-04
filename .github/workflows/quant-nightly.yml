@@ -6,9 +6,13 @@
 #                 GitHub notifies) when the thresholds let noise through or miss a clear signal.
 #   research    - baselines + seeded random formulas through the production sieve on real history
 #                 (time-varying universe, HOLDOUT never loaded). Report only, never fails on results.
-#   review      - Claude reads both reports (and the last closed review with its comments) and opens an
-#                 issue labelled quant-review. Skipped while such an issue is open, when the reports did
-#                 not change since the last review, or without Anthropic credentials.
+#   review      - one open issue labelled quant-review at a time, never a duplicate (src.quant.review sync):
+#                 no open issue -> a new one with Claude's review of both reports (and of the last closed
+#                 review with its comments); when the LLM is unavailable (billing, overload, auth, network)
+#                 or has no credentials, the issue carries the extracted reports and the review is added as a
+#                 comment once the LLM answers. Open issue -> changed reports go in as a comment, unchanged
+#                 ones only bump a confirmation counter in its body. Reports identical to the last closed
+#                 review -> nothing, unless force_review.
 #                 Credentials: Workload Identity Federation (preferred - no long-lived key; GitHub's
 #                 OIDC token is exchanged for a short-lived Anthropic token) through the repository
 #                 VARIABLES ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID (+ optional
@@ -139,52 +143,47 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true            # a failed job may have left no report - the review says so
         with: { pattern: quant-*, path: . }
-      # Gate: no credentials -> skip; an open review issue -> skip (the team has not processed it yet);
-      # reports identical to the last review (fingerprint in its body) -> skip unless force_review.
-      - name: gate
-        id: gate
+      # State from GitHub: credentials, the open review issue (its body) or else the last closed one (body +
+      # team comments, for the prompt and the "unchanged" check). src.quant.review sync decides the rest.
+      - name: issue state
+        id: state
         env:
           HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
-          FORCE: ${{ inputs.force_review || false }}
         run: |
           set -euo pipefail
-          skip() {
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::LLM review skipped: $1"
-            echo "LLM review skipped: $1" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          }
+          mkdir -p quant-review
           if [ -n "$WIF_RULE" ] && [ -n "$WIF_ORG" ]; then
             echo "auth=federation" >> "$GITHUB_OUTPUT"
           elif [ "$HAS_KEY" = "true" ]; then
             echo "auth=key" >> "$GITHUB_OUTPUT"
           else
-            skip "no Anthropic credentials (variables ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID, or secret ANTHROPIC_API_KEY)"
+            echo "auth=none" >> "$GITHUB_OUTPUT"
+            echo "::notice::no Anthropic credentials - the issue gets the reports without an LLM review"
           fi
           gh label create "$LABEL" --repo "$REPO" --color 5319e7 \
             --description "LLM review of the nightly quant reports" --force > /dev/null
           open=$(gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 1 --json number -q '.[0].number // empty')
-          [ -z "$open" ] || skip "review #$open is still open - close it to get the next one"
-          pip install --quiet tox
-          tox -q -e quant-nightly -- src.quant.review fingerprint --out quant-review
-          fp=$(cat quant-review/fingerprint.txt)
-          last=$(gh issue list --repo "$REPO" --label "$LABEL" --state closed --limit 1 --json number -q '.[0].number // empty')
-          if [ -n "$last" ]; then
-            # body + comments of the team only (anyone can comment on a public repo - not prompt material)
-            gh issue view "$last" --repo "$REPO" --json title,body,comments -q '
-              "# " + .title + "\n\n" + .body + "\n\n## Komentarze zespołu\n" +
-              ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER"
-                                     or .authorAssociation == "COLLABORATOR")
-                | "- " + .author.login + ": " + .body] | join("\n"))' > quant-review/previous.md
-            if [ "$FORCE" != "true" ] && grep -q "quant-review fingerprint=$fp" quant-review/previous.md; then
-              skip "reports unchanged since review #$last"
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+          if [ -n "$open" ]; then
+            gh issue view "$open" --repo "$REPO" --json body -q .body > quant-review/open.md
+          else
+            last=$(gh issue list --repo "$REPO" --label "$LABEL" --state closed --limit 1 --json number -q '.[0].number // empty')
+            if [ -n "$last" ]; then
+              # body + comments of the team only (anyone can comment on a public repo - not prompt material)
+              gh issue view "$last" --repo "$REPO" --json title,body,comments -q '
+                "# " + .title + "\n\n" + .body + "\n\n## Komentarze zespołu\n" +
+                ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER"
+                                       or .authorAssociation == "COLLABORATOR")
+                  | "- " + .author.login + ": " + .body] | join("\n"))' > quant-review/previous.md
             fi
           fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-      - name: review and open the issue
-        if: steps.gate.outputs.skip == 'false'
+          pip install --quiet tox
+          tox -q -e quant-nightly --notest          # build the env before the 5-minute OIDC token is fetched
+      - name: review and update the issue
         env:
-          AUTH: ${{ steps.gate.outputs.auth }}
+          AUTH: ${{ steps.state.outputs.auth }}
+          OPEN: ${{ steps.state.outputs.open }}
+          FORCE: ${{ inputs.force_review || false }}
           KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -194,30 +193,48 @@ jobs:
           if [ "$AUTH" = "federation" ]; then
             # fetched right before the call: the GitHub token is valid ~5 min, the SDK exchanges it once
             # for a short-lived Anthropic token
-            export ANTHROPIC_IDENTITY_TOKEN_FILE="$RUNNER_TEMP/anthropic-oidc.jwt"
-            curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" \
-              | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE"
-            export ANTHROPIC_FEDERATION_RULE_ID="$WIF_RULE" ANTHROPIC_ORGANIZATION_ID="$WIF_ORG"
-            [ -z "$WIF_ACCOUNT" ] || export ANTHROPIC_SERVICE_ACCOUNT_ID="$WIF_ACCOUNT"
-            [ -z "$WIF_WORKSPACE" ] || export ANTHROPIC_WORKSPACE_ID="$WIF_WORKSPACE"
-          else
+            jwt="$RUNNER_TEMP/anthropic-oidc.jwt"
+            if curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                 "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -er .value > "$jwt"; then
+              export ANTHROPIC_IDENTITY_TOKEN_FILE="$jwt"
+              export ANTHROPIC_FEDERATION_RULE_ID="$WIF_RULE" ANTHROPIC_ORGANIZATION_ID="$WIF_ORG"
+              [ -z "$WIF_ACCOUNT" ] || export ANTHROPIC_SERVICE_ACCOUNT_ID="$WIF_ACCOUNT"
+              [ -z "$WIF_WORKSPACE" ] || export ANTHROPIC_WORKSPACE_ID="$WIF_WORKSPACE"
+            else
+              echo "::warning::GitHub OIDC token unavailable - the issue gets the reports without an LLM review"
+              AUTH=none
+            fi
+          elif [ "$AUTH" = "key" ]; then
             export ANTHROPIC_API_KEY="$KEY"
           fi
-          rc=0
-          tox -q -e quant-nightly -- src.quant.review issue --out quant-review \
-            --previous quant-review/previous.md --run-url "$RUN_URL" 2>&1 | tee quant-review/llm.log \
-            || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            # An empty prepaid balance is a billing state, not a broken engine: warn instead of a red run
-            # every night. Any other failure (auth, schema, refusal) still fails the job.
-            if grep -q "credit balance is too low" quant-review/llm.log; then
-              echo "::warning::LLM review skipped: the Anthropic organization has no credits (Plans & Billing)"
-              echo "LLM review skipped: no Anthropic credits" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            exit "$rc"
-          fi
-          url=$(gh issue create --repo "$REPO" --label "$LABEL" \
-            --title "Quant nightly $(date -u +%F): $(cat quant-review/title.txt)" --body-file quant-review/body.md)
-          echo "Review: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          args=(--out quant-review --run-url "$RUN_URL")
+          [ "$AUTH" = "none" ] || args+=(--llm)
+          [ "$FORCE" != "true" ] || args+=(--force)
+          [ ! -f quant-review/open.md ] || args+=(--open quant-review/open.md)
+          [ ! -f quant-review/previous.md ] || args+=(--previous quant-review/previous.md)
+          # An unavailable LLM (billing, overload, auth, network, refusal) is not an error here: sync falls
+          # back to the reports. Only a bug in this code fails the step.
+          tox -q -e quant-nightly -- src.quant.review sync "${args[@]}"
+          action=$(cat quant-review/action.txt)
+          status=$(cat quant-review/status.txt)
+          [ ! -f quant-review/reason.txt ] || echo "::warning::LLM review unavailable: $(cat quant-review/reason.txt)"
+          case "$action" in
+            create)
+              url=$(gh issue create --repo "$REPO" --label "$LABEL" \
+                --title "Quant nightly $(date -u +%F): $(cat quant-review/title.txt)" --body-file quant-review/body.md)
+              echo "Issue created ($status): $url" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            comment)
+              gh issue comment "$OPEN" --repo "$REPO" --body-file quant-review/comment.md > /dev/null
+              if [ -f quant-review/title.txt ]; then
+                gh issue edit "$OPEN" --repo "$REPO" --body-file quant-review/body.md \
+                  --title "Quant nightly $(date -u +%F): $(cat quant-review/title.txt)" > /dev/null
+              else
+                gh issue edit "$OPEN" --repo "$REPO" --body-file quant-review/body.md > /dev/null
+              fi
+              echo "Issue #$OPEN: comment added ($status)" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            bump)
+              gh issue edit "$OPEN" --repo "$REPO" --body-file quant-review/body.md > /dev/null
+              echo "Issue #$OPEN: same reports, confirmation count bumped" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            skip)
+              echo "Reports unchanged since the last closed review - nothing to do" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+          esac
