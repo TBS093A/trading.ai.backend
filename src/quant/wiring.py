@@ -20,6 +20,14 @@ from .research import ResearchService, ResearchSettings
 DAY_MS = 24 * 3_600_000
 
 
+def formula_exchanges() -> tuple:
+    """Giełdy dozwolone dla kont wzorów: paper i testnet; mainnet dopiero po F5 i tylko z flagą."""
+    allowed = ("paper", "binance_futures_testnet")
+    if os.getenv("QUANT_ALLOW_MAINNET", "").strip().lower() in ("1", "true", "yes", "on"):
+        allowed += ("binance_futures",)
+    return allowed
+
+
 def market_data_service(db, settings: Optional[MarketDataSettings] = None,
                         transport: Optional[Transport] = None) -> MarketDataService:
     settings = settings or MarketDataSettings.from_env()
@@ -81,9 +89,15 @@ def execution_service(db) -> ExecutionService:
     monitor = monitor_service(db)
 
     def venue(account, settings: FormulaAccountSettings):
-        if account.get("exchange") != "paper":
-            raise ValueError(f"exchange {account.get('exchange')} not supported for formula accounts yet")
-        return PaperVenue(repo, settings.execution)
+        exchange = account.get("exchange")
+        if exchange == "paper":
+            return PaperVenue(repo, settings.execution)
+        if exchange not in formula_exchanges():
+            raise ValueError(f"exchange {exchange} is not enabled for formula accounts "
+                             f"(mainnet needs QUANT_ALLOW_MAINNET=true)")
+        from ..trading import binance_futures
+        from .execution.binance import BinanceVenue
+        return BinanceVenue(binance_futures.from_env(exchange), repo, settings.execution, exchange)
 
     return ExecutionService(panels=monitor.panels, formulas=factory.get_quant_registry_table(),
                             accounts=TradingAccounts(factory.get_trading_table()), repo=repo,

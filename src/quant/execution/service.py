@@ -74,19 +74,23 @@ class ExecutionService:
         venue = self.venue_factory(account, settings)
 
         formulas = await self.formulas.list(list(settings.formula_statuses), 100, 0)
+        # giełda wygrywa: pozycje z giełdy przed planowaniem (paper - nic do porównania)
+        recon_before = await self._reconcile(venue, account, at, now_ms, "before")
         positions = await venue.positions(account["id"])
         panel, t = await self._panel(formulas, positions, at, settings)
         prices = self._prices(panel, t)
 
         # funding za okres od poprzedniego rebalansu (pozycje trzymane w tym czasie); wznowiony przebieg
-        # już go naliczył
-        previous = await self.repo.last_rebalance(account["id"], before=at)
-        funding = {} if existing else self._funding(panel, positions, previous["at"] if previous else None, at)
+        # już go naliczył. Na giełdzie funding nalicza giełda (jest w saldzie).
+        funding = {}
+        if venue.simulates_funding and not existing:
+            previous = await self.repo.last_rebalance(account["id"], before=at)
+            funding = self._funding(panel, positions, previous["at"] if previous else None, at)
         if funding:
             for sym, amount in funding.items():
                 positions[sym].funding += amount
             await self.repo.save_positions(account["id"], [positions[s] for s in funding])
-        cash = account_cash(account, positions)
+        cash = await venue.cash(account, positions)
 
         equity = cash + sum(p.unrealized(prices.get(p.symbol, p.avg_price)) for p in positions.values())
         current = np.array([positions[s].qty * prices[s] / equity if s in positions and s in prices and equity > 0
@@ -99,11 +103,18 @@ class ExecutionService:
         targets = build_targets(scores, alphas, returns, current, settings.portfolio) if scored else \
             {"weights": np.zeros(len(panel.symbols)), "scale": 1.0, "vol_before": None, "turnover": 0.0,
              "turnover_wanted": 0.0}
+        # margin: suma |w| <= dźwignia * bufor (na giełdzie margin isolated per symbol; paper tak samo)
+        margin_cap = settings.execution.leverage * settings.execution.margin_buffer
+        gross = float(np.abs(targets["weights"]).sum())
+        if gross > margin_cap:
+            targets["weights"] = targets["weights"] * (margin_cap / gross)
+            targets["margin_scaled"] = margin_cap / gross
         weights = {s: float(w) for s, w in zip(panel.symbols, targets["weights"]) if abs(w) > 1e-9}
         formulas_info = [{"id": f.id, "hash": f.formula_hash, "status": f.status, "alpha": float(a),
                           "icir": icirs.get(f.id)} for f, a in zip(scored, alphas)]
         meta = {"scale": targets["scale"], "vol_before": targets["vol_before"], "turnover": targets["turnover"],
-                "turnover_wanted": targets["turnover_wanted"], "equity": equity, "bar_time": int(panel.times[t])}
+                "turnover_wanted": targets["turnover_wanted"], "equity": equity, "bar_time": int(panel.times[t]),
+                "margin_scaled": targets.get("margin_scaled")}
         await self.repo.save_target(account["id"], at, weights, formulas_info, meta)
 
         universe_now = panel.universe[t]
@@ -149,9 +160,15 @@ class ExecutionService:
                 await self._alert("rebalance.failed", {"account_id": account["id"], "rebalance_id": rebalance_id,
                                                        "status": status, "errors": errors[:10]}, now_ms)
 
-        # po wykonaniu: gotówka, wycena, kapitał
+        for d in getattr(venue, "deviations", []):
+            await self.accounts.log_event(account["id"], "fill_deviation",
+                                          f"{d['symbol']}: wypełnienie {d['fill']} vs odniesienie {d['price_ref']} "
+                                          f"({d['deviation_pct']}%)", data=d, market_time=at)
+
+        # po wykonaniu: rekoncyliacja (rozbieżność tutaj = wykonanie inne niż zapisane -> alert), wycena, kapitał
+        recon_after = await self._reconcile(venue, account, at, now_ms, "after") if fills else []
         positions = await venue.positions(account["id"])
-        cash = account_cash(account, positions)
+        cash = await venue.cash(account, positions)
         for p in positions.values():
             if p.symbol in prices:
                 p.mark_price, p.mark_time = prices[p.symbol], int(panel.times[t])
@@ -171,7 +188,8 @@ class ExecutionService:
         summary = {"orders": len(plan.orders) if plan else 0, "fills": len(fills),
                    "skipped_orders": len(plan.skipped) if plan else 0, "funding": sum(funding.values()),
                    "fees": sum(f.fee for f in fills), "equity": equity, "cash": cash,
-                   "open_positions": open_positions, "formulas": len(scored), **meta}
+                   "open_positions": open_positions, "formulas": len(scored),
+                   "reconcile_before": len(recon_before), "reconcile_after": len(recon_after), **meta}
         await self.repo.update_rebalance(rebalance_id, status, reason=reason, summary=summary, finished_at=now_ms)
         await self.accounts.log_event(account["id"], "rebalance",
                                       f"rebalans {status}: {len(fills)} wypełnień, kapitał {equity:.2f}",
@@ -179,6 +197,18 @@ class ExecutionService:
         return {"status": status, "reason": reason, "rebalance_id": rebalance_id, **summary}
 
     # ─────────── kroki ───────────
+
+    async def _reconcile(self, venue, account: Dict[str, Any], at: int, now_ms: int, when: str) -> List[Dict]:
+        """Rozbieżności giełda vs baza (już poprawione w bazie) -> zdarzenia; po wykonaniu także alert."""
+        differences = (await venue.reconcile(account["id"])).get("differences") or []
+        for d in differences:
+            await self.accounts.log_event(account["id"], "reconcile",
+                                          f"{when}: {d['symbol']} giełda {d['exchange']:+.8g} ≠ baza {d['db']:+.8g} "
+                                          f"- przyjęta giełda", data={**d, "when": when}, market_time=at)
+        if differences and when == "after":
+            await self._alert("reconcile.mismatch", {"account_id": account["id"], "when": when,
+                                                     "differences": differences[:10]}, now_ms)
+        return differences
 
     async def _panel(self, formulas: Sequence[Any], positions: Dict[str, Position], at: int,
                      settings: FormulaAccountSettings):
@@ -264,7 +294,9 @@ class ExecutionService:
             return None
         positions = await self.repo.positions(account_id)
         unrealized = sum(p.unrealized() for p in positions.values())
-        return {"account": account, "equity": account_cash(account, positions) + unrealized, "unrealized": unrealized,
+        # paper: gotówka z pozycji; giełda: saldo z ostatniego rebalansu (giełdy nie pytamy przy odczycie)
+        cash = account_cash(account, positions) if account.get("exchange") == "paper" else float(account["cash"])
+        return {"account": account, "equity": cash + unrealized, "unrealized": unrealized,
                 "positions": [p.__dict__ for p in positions.values() if abs(p.qty) > 1e-12],
                 "target": await self.repo.latest_target(account_id),
                 "settings": FormulaAccountSettings.from_dict(account.get("risk_json")).as_dict()}

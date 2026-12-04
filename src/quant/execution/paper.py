@@ -12,12 +12,20 @@ from .ports import ExecutionRepository
 
 
 class PaperVenue:
+    simulates_funding = True          # funding liczy rebalans ze stawek z panelu
+    deviations: list = []             # wypełnienie zawsze po cenie odniesienia +- poślizg
+
     def __init__(self, repo: ExecutionRepository, settings: ExecutionSettings):
         self.repo = repo
         self.settings = settings
 
     async def positions(self, account_id: int) -> Dict[str, Position]:
         return await self.repo.positions(account_id)
+
+    async def cash(self, account: Dict[str, Any], positions: Dict[str, Position]) -> float:
+        """Kapitał startowy + zrealizowany PnL - opłaty + funding (z pozycji, nie przyrostowo)."""
+        return float(account["starting_equity"]) + sum(p.realized_pnl - p.fees + p.funding
+                                                       for p in positions.values())
 
     async def rules(self, symbols: Sequence[str]) -> Dict[str, SymbolRules]:
         return {s: SymbolRules() for s in symbols}

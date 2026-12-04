@@ -610,6 +610,30 @@ targets(t)  ──▶  bieżące pozycje (z trading_positions / z giełdy po rec
 - Tabele: `quant_rebalances` (UNIQUE konto + slot), `quant_targets` (wagi i wzory z `alpha` per rebalans),
   `quant_positions`, `quant_fills`. Konto: `POST /quant/accounts` (admin).
 
+### Implementacja (F5, testnet)
+
+- `src/quant/execution/binance.py`: `BinanceVenue` na adapterze `src/trading/binance_futures.py` (ten sam
+  podpisany klient, filtry symbolu i idempotencja co konta setupów; moduł quant nie czyta przy tym danych
+  harmoników). Zlecenie MARKET (`reduceOnly` dla redukcji) z `client_order_id` z planu; przed wystawieniem
+  pytanie giełdy o ten id, więc zlecenie przyjęte w przerwanym przebiegu (zgubiona odpowiedź) nie idzie drugi
+  raz. Ilość, średnia cena i prowizja (`userTrades`) pochodzą z giełdy.
+- Symbol, którego giełda nie ma (testnet ma mniej kontraktów niż mainnet) dostaje nieosiągalne minimum -
+  plan go pomija (`below_exchange_minimum`).
+- Reconcile przed planowaniem i po wykonaniu: giełda wygrywa (ilość i cena wejścia z `positionRisk` →
+  `quant_positions`), każda rozbieżność → `trading_events` (`reconcile`). Rozbieżność **po** wykonaniu (giełda
+  zrobiła co innego, niż zapisaliśmy) → alert `reconcile.mismatch`. Liczby z obu przebiegów są w podsumowaniu
+  rebalansu (`reconcile_before`, `reconcile_after`) - to miara kryterium F5.
+- Gotówka konta giełdowego = saldo portfela z giełdy; funding nalicza giełda (venue `simulates_funding =
+  False`). Kapitał startowy przy tworzeniu konta = saldo.
+- Margin: suma |w| ≤ `leverage × margin_buffer` (domyślnie 2 × 0,95), dźwignia ustawiana na symbolu przed
+  pierwszym zwiększeniem (margin isolated, one-way). Ten sam limit działa na paper, żeby paper i giełda
+  były porównywalne.
+- Cena odniesienia (sizing, wycena) pochodzi z panelu (mainnet). Testnet bywa daleko od mainnetu - wypełnienie
+  dalej niż `max_fill_deviation_pct` (2%) zapisuje zdarzenie `fill_deviation`.
+- Klucz API = jedno konto: pozycja netto na symbolu jest wspólna dla klucza, więc REST nie pozwala założyć
+  konta wzorów na giełdzie używanej przez inne aktywne konto (i odwrotnie w `/trading/accounts`).
+- Mainnet (`binance_futures`) dla kont wzorów tylko z `QUANT_ALLOW_MAINNET=true`.
+
 ---
 
 ## 12. Monitoring i emerytura
