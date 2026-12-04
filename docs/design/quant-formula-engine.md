@@ -701,6 +701,13 @@ Alerty: istniejący mechanizm e-mail (`harmonic_alerts`, szablony HTML) dostaje 
   (min. 10 dni, inaczej równe wagi).
 - Raport celu F4: `GET /quant/monitor/report` - per wzór realne rank IC / IC / ICIR / Sharpe / drawdown
   obok DEV / VALIDATION / HOLDOUT z rejestru i `real_vs_dev_rank_ic`.
+- Konto vs model (`execution/tracking.py`, w każdym rebalansie): za okres od poprzedniego rebalansu
+  (`done` / `partial`) model = Σ w_docelowe · zmiana ceny − funding, realizacja = kapitał przed handlem /
+  kapitał po poprzednim handlu − 1. Wynik w `summary.tracking` rebalansu, seria i podsumowanie (wynik
+  skumulowany, tracking error, korelacja) w `GET /quant/accounts/{id}/tracking`. Średni |rozjazd| z
+  `tracking_window` (7) okresów > `tracking_alert_pct` (0,5% na okres, min. 3 okresy) → zdarzenie
+  `tracking_divergence` i alert `tracking.divergence`. Na paper rozjazd jest ~0 (test < 0,02% na okres), więc
+  alert oznacza błąd księgowania; na giełdzie mierzy jakość wykonania (pominięte zlecenia, ceny wypełnień).
 - Alerty: `AlertDispatcher` czyta `quant_outbox` (zdarzenia rejestru + execution + monitor), wysyła jeden
   mail zbiorczy (tekst + HTML z `src/templates/email/quant_alerts.html`, motyw i loader jak alerty setupów,
   przycisk do `FRONTEND_URL`) na adresy z `QUANT_ALERT_EMAILS` przez `SMTP_*` i oznacza

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..portfolio import PortfolioSettings
+from .tracking import TrackingSettings
 
 REBALANCE_STATUSES = ("planned", "executing", "done", "partial", "failed", "skipped")
 FINAL_STATUSES = ("done", "partial", "failed", "skipped")
@@ -90,6 +91,13 @@ class ExecutionSettings:
     leverage: int = 2                    # dźwignia na symbol, margin isolated
     margin_buffer: float = 0.95          # wartość brutto portfela <= saldo * dźwignia * bufor
     max_fill_deviation_pct: float = 2.0  # wypełnienie dalej od ceny odniesienia -> zdarzenie fill_deviation
+    # konto vs model (tracking.py)
+    tracking_window: int = 7             # ostatnie okresy do średniego rozjazdu
+    tracking_alert_pct: float = 0.5      # średni |realizacja - model| w % na okres -> alert tracking.divergence
+
+    @property
+    def tracking(self) -> TrackingSettings:
+        return TrackingSettings(window=self.tracking_window, alert_pct=self.tracking_alert_pct)
 
     @classmethod
     def from_dict(cls, data: Optional[Dict]) -> "ExecutionSettings":

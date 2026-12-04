@@ -8,8 +8,9 @@ import unittest
 import numpy as np
 
 from src.quant.execution import (ExecutionService, ExecutionSettings, FormulaAccountSettings, GuardContext,
-                                 Order, PaperVenue, Position, SymbolRules, account_cash, apply_fill,
-                                 plan_rebalance, round_step, run_guards)
+                                 Order, PaperVenue, Position, SymbolRules, TrackingSettings, account_cash,
+                                 apply_fill, divergence, period_tracking, plan_rebalance, round_step, run_guards,
+                                 tracking_summary)
 from src.quant.market_data import Panel
 from src.quant.monitor import (AlertDispatcher, MonitorService, MonitorSettings, correlation_victims,
                                drawdown_rule, ic_rule, max_drawdown, realized_icir, render)
@@ -182,7 +183,7 @@ class MemoryExecRepo:
         r = self.rebalances_[rebalance_id]
         r["status"] = status
         r["reason"] = reason or r.get("reason")
-        r["summary"] = summary or r.get("summary")
+        r["summary_json"] = summary or r.get("summary_json")
 
     async def last_rebalance(self, account_id, before):
         rows = [r for r in self.rebalances_.values() if r["account_id"] == account_id and r["at"] < before]
@@ -192,10 +193,17 @@ class MemoryExecRepo:
         self.targets[(account_id, at)] = {"weights": weights, "formulas": formulas, "meta": meta}
 
     async def rebalances(self, account_id, limit, offset):
-        return list(self.rebalances_.values())
+        rows = sorted((r for r in self.rebalances_.values() if r["account_id"] == account_id),
+                      key=lambda r: r["at"], reverse=True)
+        return [dict(r) for r in rows[offset:offset + limit]]
 
     async def latest_target(self, account_id):
         return None
+
+    async def target_at(self, account_id, at):
+        t = self.targets.get((account_id, at))
+        return copy.deepcopy({"weights_json": t["weights"], "formulas_json": t["formulas"],
+                              "meta_json": t["meta"]}) if t else None
 
     async def fills(self, account_id, limit, offset):
         return list(self.fills_.values())
@@ -411,11 +419,100 @@ class TestExecutionService(unittest.TestCase):
         self.assertTrue(self.accounts.account["kill_switch"])
         self.assertIn("kill_switch", [e["topic"] for e in self.outbox.events])
 
+    def test_paper_account_tracks_model(self):
+        """Paper wykonuje wagi docelowe po cenie zamknięcia (+ poślizg już w kapitale po handlu), więc zmiana
+        kapitału w okresie = wynik wag modelu; rozjazd tylko z pominiętych drobnych zleceń i bazy kapitału."""
+        svc = self.service()
+        outs = [run(svc.rebalance(dict(self.accounts.account), NOW + d * DAY_MS)) for d in range(6)]
+        self.assertIsNone(outs[0]["tracking"])                    # pierwszy rebalans - brak okresu
+        for out in outs[1:]:
+            tr = out["tracking"]
+            self.assertIsNotNone(tr, out)
+            self.assertNotEqual(tr["model_price"], 0.0)
+            self.assertNotEqual(tr["model_funding"], 0.0)
+            self.assertLess(abs(tr["diff"]), 2e-4, tr)
+        self.assertNotIn("tracking.divergence", [e["topic"] for e in self.outbox.events])
+        report = run(svc.tracking(1, 30))
+        self.assertEqual(report["summary"]["periods"], 5)
+        self.assertGreater(report["summary"]["correlation"], 0.99)
+        self.assertEqual([r["at"] for r in report["series"]], sorted(r["at"] for r in report["series"]))
+
+    def test_lost_money_outside_the_model_alerts(self):
+        """Kapitał ucieka poza modelem (np. błąd księgowania opłat) -> po min_periods okresach alert."""
+        svc = self.service()
+        for d in range(5):
+            if d:
+                sym = next(iter(self.repo.positions_[1]))
+                # 0,8% kapitału znika w każdym okresie (poniżej dziennego limitu straty 2%, powyżej progu 0,5%)
+                self.repo.positions_[1][sym].fees += 80.0
+            out = run(svc.rebalance(dict(self.accounts.account), NOW + d * DAY_MS))
+            self.assertEqual(out["status"], "done", out)
+        alerts = [e for e in self.outbox.events if e["topic"] == "tracking.divergence"]
+        self.assertEqual(len(alerts), 2)                          # okresy 3 i 4 (min_periods = 3)
+        self.assertGreater(alerts[0]["payload_json"]["mean_abs_diff_pct"], 0.7)
+        self.assertIn("tracking_divergence", [k for k, _, _ in self.accounts.events])
+
+    def test_skipped_previous_rebalance_is_not_tracked(self):
+        svc = self.service()
+        self.accounts.account["kill_switch"] = True
+        run(svc.rebalance(dict(self.accounts.account), NOW))
+        self.accounts.account["kill_switch"] = False
+        out = run(svc.rebalance(dict(self.accounts.account), NOW + DAY_MS))
+        self.assertIsNone(out["tracking"])
+
     def test_settings_roundtrip(self):
         s = FormulaAccountSettings.from_dict({"max_weight": 0.05, "fee_pct": 0.02, "formula_statuses": ["live"],
                                               "unknown": 1})
         self.assertEqual((s.portfolio.max_weight, s.execution.fee_pct, s.formula_statuses), (0.05, 0.02, ("live",)))
         self.assertEqual(FormulaAccountSettings.from_dict(s.as_dict()), s)
+
+
+class TestTracking(unittest.TestCase):
+    def panel(self):
+        times = START + np.arange(48) * HOUR_MS
+        close = np.column_stack([np.full(48, 100.0), np.full(48, 50.0)])
+        close[30:, 0] = 110.0                                     # A +10%, B bez zmian
+        funding = np.zeros((48, 2))
+        settle = np.flatnonzero((times + HOUR_MS) % (8 * HOUR_MS) == 0)
+        funding[settle] = 0.001
+        fields = {"close": close, "funding": funding}
+        return Panel(times, ("A", "B"), fields, np.ones((48, 2), dtype=bool))
+
+    def test_model_return_price_and_funding(self):
+        p = self.panel()
+        prev_at, at = int(p.times[24]), int(p.times[47]) + HOUR_MS
+        tr = period_tracking({"A": 0.5, "B": -0.5}, p, int(p.times[23]), 47, prev_at, at, 1000.0, 1040.0)
+        self.assertAlmostEqual(tr["model_price"], 0.05)
+        settles = int(((p.times + HOUR_MS > prev_at) & (p.times + HOUR_MS <= at)
+                       & ((p.times + HOUR_MS) % (8 * HOUR_MS) == 0)).sum())
+        self.assertAlmostEqual(tr["model_funding"], -(0.5 - 0.5) * 0.001 * settles)   # long i short się znoszą
+        self.assertAlmostEqual(tr["realized"], 0.04)
+        self.assertAlmostEqual(tr["diff"], 0.04 - 0.05)
+        long_only = period_tracking({"A": 1.0}, p, int(p.times[23]), 47, prev_at, at, 1000.0, 1000.0)
+        self.assertAlmostEqual(long_only["model_funding"], -0.001 * settles)
+
+    def test_missing_inputs(self):
+        p = self.panel()
+        self.assertIsNone(period_tracking({"A": 1.0}, p, None, 47, 0, 1, 1000.0, 1000.0))
+        self.assertIsNone(period_tracking({"A": 1.0}, p, 123, 47, 0, 1, 1000.0, 1000.0))   # świeca spoza panelu
+        self.assertIsNone(period_tracking({"A": 1.0}, p, int(p.times[0]), 47, 0, 1, None, 1000.0))
+        tr = period_tracking({"Z": 1.0}, p, int(p.times[0]), 47, 0, 1, 1000.0, 1000.0)
+        self.assertEqual(tr["missing"], ["Z"])
+
+    def test_divergence_window(self):
+        s = TrackingSettings(window=4, alert_pct=0.5, min_periods=3)
+        self.assertIsNone(divergence([0.01, 0.01], s))                     # za mało okresów
+        self.assertIsNone(divergence([0.001, -0.002, 0.003, None], s))
+        alert = divergence([0.0, 0.0, 0.01, -0.01, 0.02, 0.0], s)       # ostatnie 4: |.| średnio 1%
+        self.assertAlmostEqual(alert["mean_abs_diff_pct"], 1.0)
+        self.assertAlmostEqual(alert["cumulative_diff_pct"], 2.0)
+
+    def test_summary(self):
+        rows = [{"model": m, "realized": r} for m, r in ((0.01, 0.009), (-0.02, -0.021), (0.03, 0.031))]
+        s = tracking_summary(rows)
+        self.assertAlmostEqual(s["model_total"], 1.01 * 0.98 * 1.03 - 1)
+        self.assertGreater(s["correlation"], 0.99)
+        self.assertEqual(tracking_summary([])["periods"], 0)
 
 
 # ─────────── monitor ───────────
