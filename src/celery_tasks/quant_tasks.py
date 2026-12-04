@@ -9,6 +9,7 @@ universe_rebuild  - codziennie: snapshoty uniwersum na początek każdego miesi�
 research_run      - przebieg sita: 15 wzorów ręcznych albo n losowych (POST /quant/research/runs)
 formula_backtest  - backtest jednego wzoru na żądanie (POST /quant/formulas/backtest), bez rejestru
 manual_formula    - wzór admina przez to samo sito, wynik w rejestrze (POST /quant/formulas)
+generate          - codziennie 01:00: LLM + grupa kontrolna (proces _run_quant_generate, domyślnie wyłączony)
 registry_promote  - codziennie 01:30: validated -> paper (proces _run_quant_promote)
 
 Kolejki: market data na sync_queue (głównie I/O); research na analysis_queue (CPU, numpy - jak fit modeli
@@ -109,6 +110,23 @@ def quant_manual_formula_task(self, formula: str, hypothesis: str = "", actor: s
     logger.info(f"🔬 quant manual formula od {actor}: {result['outcome']} na etapie {result['stage']} "
                 f"(ID: {self.request.id})")
     return {'success': True, 'task_id': self.request.id, 'result': result}
+
+
+@celery.task(bind=True, name='quant_tasks.generate')
+def quant_generate_task(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Codziennie (_run_quant_generate): propozycje LLM-a + grupa kontrolna z generatora losowego."""
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(service):
+        return await service.generate(now)
+
+    report = run_async_task_safely(_with_service, run, wiring.generator_service)
+    if report.get("error"):
+        logger.error(f"🤖 quant generator: {report['error']} (ID: {self.request.id})")
+    else:
+        logger.info(f"🤖 quant generator: {report['candidates']} propozycji, {report['validated']} przeszło sito, "
+                    f"koszt ${report['cost_usd']:.4f} (ID: {self.request.id})")
+    return {'success': not report.get("error"), 'task_id': self.request.id, 'report': report}
 
 
 @celery.task(bind=True, name='quant_tasks.registry_promote')

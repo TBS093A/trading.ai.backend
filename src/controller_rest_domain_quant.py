@@ -15,6 +15,8 @@ POST /quant/formulas             (admin) ręczny wzór przez to samo sito, wynik
 POST /quant/formulas/{id}/promote  (admin) paper -> live; 409, gdy guard nie pozwala.
 POST /quant/formulas/{id}/retire   (admin) emerytura wzoru paper / live.
 POST /quant/registry/promote     (admin) przebieg promocji validated -> paper teraz (202).
+GET  /quant/generator/context    (admin) podgląd promptu LLM-a (bez wywołania i kosztu).
+POST /quant/generator/run        (admin) przebieg generatora LLM + grupa kontrolna teraz (202).
 
 F2 - research (sito, księga prób, baseline'y):
 POST /quant/research/runs        (admin) {"generator": "baseline"|"random", "n", "seed"} -> task_id
@@ -99,7 +101,8 @@ def _enqueue(task_name: str, **kwargs) -> str:
                    "research": (quant_tasks.quant_research_run_task, "analysis_queue"),
                    "backtest": (quant_tasks.quant_formula_backtest_task, "analysis_queue"),
                    "manual": (quant_tasks.quant_manual_formula_task, "analysis_queue"),
-                   "promote": (quant_tasks.quant_registry_promote_task, "analysis_queue")}[task_name]
+                   "promote": (quant_tasks.quant_registry_promote_task, "analysis_queue"),
+                   "generate": (quant_tasks.quant_generate_task, "analysis_queue")}[task_name]
     return task.apply_async(kwargs=kwargs, queue=queue).id
 
 
@@ -209,6 +212,22 @@ class RetireIn(BaseModel):
 async def retire_formula(formula_id: int, body: RetireIn, current_user: AuthUser = Depends(require_admin),
                          service=Depends(get_registry)):
     return await _decide(service.retire, formula_id, _actor(current_user), body.reason, _now())
+
+
+@router.get("/generator/context")
+async def generator_context(current_user: AuthUser = Depends(require_admin), db=Depends(get_db)):
+    """Podgląd promptu, który dostałby LLM teraz (bez wywołania, bez kosztu)."""
+    service = wiring.generator_service(db, with_llm=False)
+    ctx = await service.context(_now())
+    return {"system": ctx.system, "prompt": ctx.prompt, "context_hash": ctx.context_hash,
+            "known_hashes": list(ctx.known_hashes), "stats": ctx.stats,
+            "settings": {k: v for k, v in service.settings.__dict__.items()}}
+
+
+@router.post("/generator/run", status_code=202)
+async def run_generator(current_user: AuthUser = Depends(require_admin)):
+    """Przebieg generatora teraz (kosztuje - limit QUANT_LLM_DAILY_BUDGET_USD na dobę)."""
+    return {"task_id": await asyncio.to_thread(_enqueue, "generate")}
 
 
 @router.post("/registry/promote", status_code=202)
