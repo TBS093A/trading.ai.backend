@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from src.quant.execution import ExecutionService, ExecutionSettings, Order, Position
 from src.quant.execution.binance import BinanceVenue, FillError
-from src.trading.binance_futures import BinanceFuturesClient, BinanceFuturesExchange
+from src.trading.binance_futures import BinanceFuturesClient, BinanceFuturesExchange, PriceUnavailable
 
 from .test_quant_portfolio_execution import (NOW, FakeFormulas, FakePanels, MemoryAccounts, MemoryExecRepo,
                                              MemoryOutbox, make_formula)
@@ -32,6 +32,8 @@ class FakeFapi:
         self.calls = []
         self.drop_response = set()               # client id: zlecenie przyjęte, odpowiedź zgubiona (timeout)
         self.reject = {}                         # symbol -> (code, msg)
+        self.hide_price = set()                  # client id: GET /order answers avgPrice "0" although filled
+        self.trades_have_price = True            # userTrades still carry price/qty for hidden-price orders
 
     async def __call__(self, method, url, headers):
         parts = urlsplit(url)
@@ -104,13 +106,21 @@ class FakeFapi:
         return 200, dict(o)
 
     def get_fapi_v1_order(self, p):
-        o = self.orders.get(p.get("origClientOrderId"))
+        if "orderId" in p:
+            o = next((o for o in self.orders.values() if str(o["orderId"]) == p["orderId"]), None)
+        else:
+            o = self.orders.get(p.get("origClientOrderId"))
+        if o and o["clientOrderId"] in self.hide_price:          # FILLED, executedQty set, no price in the order
+            o = {**o, "avgPrice": "0"}
         return (200, dict(o)) if o else (400, {"code": -2013, "msg": "Order does not exist."})
 
     def get_fapi_v1_userTrades(self, p):
         o = next((o for o in self.orders.values() if str(o["orderId"]) == p["orderId"]), None)
+        if o["clientOrderId"] in self.hide_price and not self.trades_have_price:
+            return 200, []
         fee = float(o["executedQty"]) * float(o["avgPrice"]) * FEE
-        return 200, [{"orderId": o["orderId"], "commission": f"{fee:.8f}", "commissionAsset": "USDT"}]
+        return 200, [{"orderId": o["orderId"], "commission": f"{fee:.8f}", "commissionAsset": "USDT",
+                      "price": o["avgPrice"], "qty": o["executedQty"]}]
 
     def posted_orders(self):
         return [p for m, path, p in self.calls if m == "POST" and path == "/fapi/v1/order"]
@@ -152,6 +162,33 @@ class TestBinanceVenue(unittest.TestCase):
         self.assertEqual(len(self.fake.posted_orders()), 1)          # drugie wystawienie nie poszło
         self.assertEqual(fill.qty, 100.0)
         self.assertEqual(self.fake.positions["BBBUSDT"][0], -100.0)
+
+    def test_resumed_fill_without_price_in_the_order_takes_it_from_trades(self):
+        # #24: resuming reads the existing order; GET answers FILLED with avgPrice "0" and no cumQuote
+        cid = "q1-1-BBBUSDT-i"
+        self.fake.drop_response.add(cid)
+        self.fake.hide_price.add(cid)
+        with self.assertRaises(TimeoutError):
+            run(self.venue.place_market(1, 1, Order("BBBUSDT", "sell", 100.0, False, cid, 2.0), 0))
+        fill = run(self.venue.place_market(1, 1, Order("BBBUSDT", "sell", 100.0, False, cid, 2.0), 0))
+        self.assertEqual((fill.qty, fill.price), (100.0, 2.0))          # price from userTrades
+        self.assertEqual(len(self.fake.posted_orders()), 1)
+
+    def test_resumed_fill_without_any_price_is_not_booked_nor_resent(self):
+        cid = "q1-1-BBBUSDT-i"
+        self.fake.drop_response.add(cid)
+        self.fake.hide_price.add(cid)
+        self.fake.trades_have_price = False
+        with self.assertRaises(TimeoutError):
+            run(self.venue.place_market(1, 1, Order("BBBUSDT", "sell", 100.0, False, cid, 2.0), 0))
+        with self.assertRaises(PriceUnavailable):
+            run(self.venue.place_market(1, 1, Order("BBBUSDT", "sell", 100.0, False, cid, 2.0), 0))
+        self.assertEqual(len(self.fake.posted_orders()), 1)          # no second POST
+        self.assertNotIn("BBBUSDT", run(self.repo.positions(1)))     # nothing booked at price 0
+        self.fake.trades_have_price = True                           # the price shows up later
+        fill = run(self.venue.place_market(1, 1, Order("BBBUSDT", "sell", 100.0, False, cid, 2.0), 0))
+        self.assertEqual((fill.qty, fill.price), (100.0, 2.0))
+        self.assertEqual(len(self.fake.posted_orders()), 1)
 
     def test_rules_mark_missing_symbol_untradable(self):
         rules = run(self.venue.rules(["AAAUSDT", "CCCUSDT"]))

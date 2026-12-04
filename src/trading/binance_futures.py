@@ -14,6 +14,7 @@ stan zleceń i pozycji.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 from typing import Any, Dict, List, Optional
@@ -36,6 +37,12 @@ ALGO_TERMINAL = {"CANCELED": "cancelled", "EXPIRED": "expired", "REJECTED": "rej
 # "Order does not exist" / "Unknown order sent" - zlecenia nie ma (nie doszło albo już nieaktywne).
 # Inny kod przy zapytaniu = wyjątek: lepiej przerwać przebieg niż wystawić zlecenie drugi raz.
 NOT_FOUND_CODES = {-2013, -2011}
+
+
+class PriceUnavailable(Exception):
+    """A filled order without an average price yet. Deliberately not a RuntimeError / BinanceError: callers
+    treat those as "rejected", while this order did fill - its state is unknown until the next pass reads it
+    again by client order id (never a second POST)."""
 NO_CHANGE_CODES = {-4046}          # "No need to change margin type."
 WOULD_TRIGGER_CODE = -2021         # "Order would immediately trigger."
 
@@ -204,16 +211,9 @@ class BinanceFuturesExchange:
         params["newOrderRespType"] = "RESULT"
         if btype == "LIMIT":
             params.update(timeInForce="GTC", price=_fmt(rules.price(order["price"])))
-        state = self._order_state(await self.client.request("POST", "/fapi/v1/order", params))
-        if state.filled_qty > 0 and state.avg_price <= 0:
-            # The POST response of a filled MARKET order can carry avgPrice "0" (seen on the testnet:
-            # FILLED, executedQty set, avgPrice 0, the real price only on a later GET). Recording that
-            # would book the fill at price 0, so ask for the order again.
-            fresh = await self.client.request("GET", "/fapi/v1/order", {"symbol": sym, "orderId": state.exchange_order_id})
-            state = self._order_state(fresh)
-            if state.avg_price <= 0:
-                raise RuntimeError(f"{sym}: order {state.client_order_id} filled {state.filled_qty} without a price")
-        return state
+        # The POST response of a filled MARKET order can carry avgPrice "0" (seen on the testnet: FILLED,
+        # executedQty set, avgPrice 0, the real price only on a later GET).
+        return await self._priced(sym, self._order_state(await self.client.request("POST", "/fapi/v1/order", params)))
 
     async def get(self, order: Dict[str, Any]) -> Optional[OrderState]:
         """Stan po client order id; None = giełda nie zna zlecenia."""
@@ -227,13 +227,39 @@ class BinanceFuturesExchange:
                         "GET", "/fapi/v1/order", {"symbol": sym, "orderId": state.fill_order_id}))
                     state.status, state.filled_qty, state.avg_price = inner.status, inner.filled_qty, inner.avg_price
                     state.update_time = inner.update_time
-                return state
-            return self._order_state(await self.client.request(
-                "GET", "/fapi/v1/order", {"symbol": sym, "origClientOrderId": order["client_order_id"]}))
+            else:
+                state = self._order_state(await self.client.request(
+                    "GET", "/fapi/v1/order", {"symbol": sym, "origClientOrderId": order["client_order_id"]}))
         except BinanceError as e:
             if e.code in NOT_FOUND_CODES:
                 return None
             raise
+        # outside the try: a "not found" while looking up the price must not read as "unknown order" (that
+        # would make the caller send the order again)
+        return await self._priced(sym, state)
+
+    async def _priced(self, sym: str, state: OrderState) -> OrderState:
+        """A filled quantity always comes with a positive average price: from the order (avgPrice, else
+        cumQuote / executedQty), a fresh read of it, or its fills (userTrades). Without one the fill must not be
+        booked - PriceUnavailable, the order stays on the exchange under its client id for the next pass."""
+        if state.filled_qty <= 0 or state.avg_price > 0:
+            return state
+        order_id = state.fill_order_id or state.exchange_order_id
+        fresh = self._order_state(await self.client.request("GET", "/fapi/v1/order",
+                                                            {"symbol": sym, "orderId": order_id}))
+        price = fresh.avg_price if fresh.filled_qty > 0 else 0.0
+        if price <= 0:
+            trades = await self.client.request("GET", "/fapi/v1/userTrades", {"symbol": sym, "orderId": order_id})
+            qty = sum(float(t.get("qty") or 0) for t in trades or [])
+            quote = sum(float(t.get("qty") or 0) * float(t.get("price") or 0) for t in trades or [])
+            price = quote / qty if qty > 0 else 0.0
+        if not (price > 0 and math.isfinite(price)):
+            raise PriceUnavailable(f"{sym}: order {state.client_order_id} filled {state.filled_qty} "
+                                   "but the exchange gives no price yet")
+        if fresh.filled_qty > state.filled_qty:
+            state.filled_qty, state.status, state.update_time = fresh.filled_qty, fresh.status, fresh.update_time
+        state.avg_price = price
+        return state
 
     async def cancel(self, order: Dict[str, Any]) -> Optional[OrderState]:
         """Anuluje i zwraca stan po anulowaniu (mogło się wypełnić w międzyczasie)."""

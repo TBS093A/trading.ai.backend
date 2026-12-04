@@ -42,6 +42,8 @@ class FakeBinance:
         self.reject_next = {}      # (method, path) -> (code, msg)
         self.clock_skew_once = False
         self.stale_post_avg = False  # POST /order of a MARKET order answers avgPrice "0" although filled
+        self.hide_get_price = False  # GET /order answers avgPrice "0" (and no cumQuote) although filled
+        self.trades_have_price = True
 
     # ─────────── HTTP ───────────
 
@@ -118,6 +120,8 @@ class FakeBinance:
             o = next((o for o in self.orders.values() if str(o["orderId"]) == p["orderId"]), None)
         else:
             o = self.orders.get(p["origClientOrderId"])
+        if o and self.hide_get_price:
+            o = {**o, "avgPrice": "0"}
         return (200, dict(o)) if o else (400, {"code": -2013, "msg": "Order does not exist."})
 
     def delete_fapi_v1_order(self, p):
@@ -158,8 +162,11 @@ class FakeBinance:
         o = next((o for o in self.orders.values() if str(o["orderId"]) == p["orderId"]), None)
         if not o or float(o["executedQty"]) == 0:
             return 200, []
+        if self.hide_get_price and not self.trades_have_price:
+            return 200, []
         fee = float(o["executedQty"]) * float(o["avgPrice"]) * 0.0004
-        return 200, [{"orderId": o["orderId"], "commission": f"{fee:.8f}", "commissionAsset": "USDT"}]
+        return 200, [{"orderId": o["orderId"], "commission": f"{fee:.8f}", "commissionAsset": "USDT",
+                      "price": o["avgPrice"], "qty": o["executedQty"]}]
 
     # ─────────── zdarzenia rynku ───────────
 
@@ -294,6 +301,24 @@ class TestClient_(unittest.TestCase):
         state = asyncio.run(ex.place(row, rules))
         self.assertEqual((state.status, state.filled_qty, state.avg_price), ("filled", 1.0, 150.0))
         self.assertEqual([c[1] for c in fake.calls[-2:]], ["/fapi/v1/order", "/fapi/v1/order"])   # POST, then GET
+
+    def test_existing_order_read_without_price(self):
+        # #24: reading an existing order (resume, SL/TP sync) - FILLED, avgPrice "0", no cumQuote
+        fake = FakeBinance(price=150.0)
+        ex = bf.BinanceFuturesExchange(bf.BinanceFuturesClient(KEY, SECRET, "https://x", transport=fake))
+        rules = asyncio.run(ex.rules("BTC/USDT"))
+        row = {"symbol": "BTC/USDT", "side": "buy", "order_type": "market", "qty": 1.0, "purpose": "entry",
+               "client_order_id": "m-2"}
+        asyncio.run(ex.place(row, rules))
+        fake.hide_get_price = True
+        state = asyncio.run(ex.get(row))
+        self.assertEqual((state.filled_qty, state.avg_price), (1.0, 150.0))      # from userTrades
+        fake.trades_have_price = False
+        with self.assertRaises(bf.PriceUnavailable):
+            asyncio.run(ex.get(row))
+        # live.py marks RuntimeError / BinanceError from place() as "rejected" - a filled order must not be
+        self.assertFalse(issubclass(bf.PriceUnavailable, (RuntimeError, bf.BinanceError)))
+        self.assertEqual(len(fake.posted("/fapi/v1/order")), 1)
 
     def test_avg_price_falls_back_to_cum_quote(self):
         body = {"clientOrderId": "c", "orderId": 1, "status": "FILLED", "executedQty": "0.002", "avgPrice": "0",
