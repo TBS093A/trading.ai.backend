@@ -114,6 +114,16 @@ MIGRATIONS: List[Migration] = [
              AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
                              WHERE c.system_sync_job_id = system_sync_job.id)""",
     ]),
+    # Quant registry (src/quant/registry): codziennie 01:30 promocja validated -> paper (HOLDOUT, deflated
+    # Sharpe, korelacja z aktywnymi, sloty) i wygaszanie validated bez slotu.
+    Migration(8, "quant_registry_promote_cron", [
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_promote') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant formula promotion - _run_quant_promote', id, 1, 30, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_promote'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+    ]),
 ]
 
 

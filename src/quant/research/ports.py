@@ -9,6 +9,12 @@ class PanelSource(Protocol):
     async def panel(self, start: int, end: int, symbols: Optional[Sequence[str]] = None) -> Any: ...
 
 
+class VerdictSink(Protocol):
+    """Odbiorca werdyktów sita (rejestr wzorów). Research nie zna modułu registry - tylko ten port."""
+
+    async def record_verdict(self, verdict: Dict[str, Any]) -> None: ...
+
+
 class ResearchRepository(Protocol):
     async def create_run(self, generator: str, as_of: int, params: Dict[str, Any], created_at: int) -> int: ...
 

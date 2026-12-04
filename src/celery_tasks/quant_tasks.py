@@ -7,7 +7,9 @@ universe_rebuild  - codziennie: snapshoty uniwersum na początek każdego miesi�
                     (proces _run_quant_universe_rebuild albo POST /quant/universe/rebuild)
 
 research_run      - przebieg sita: 15 wzorów ręcznych albo n losowych (POST /quant/research/runs)
-formula_backtest  - backtest jednego wzoru na żądanie (POST /quant/formulas/backtest)
+formula_backtest  - backtest jednego wzoru na żądanie (POST /quant/formulas/backtest), bez rejestru
+manual_formula    - wzór admina przez to samo sito, wynik w rejestrze (POST /quant/formulas)
+registry_promote  - codziennie 01:30: validated -> paper (proces _run_quant_promote)
 
 Kolejki: market data na sync_queue (głównie I/O); research na analysis_queue (CPU, numpy - jak fit modeli
 harmonicznych). Osobna quant_queue dopiero, gdy research zacznie blokować analizy (zmiana w k8s).
@@ -92,3 +94,32 @@ def quant_formula_backtest_task(self, formula: str, hypothesis: str = "",
     logger.info(f"🔬 quant backtest {result['fingerprint']}: {result['outcome']} na etapie {result['stage']} "
                 f"(ID: {self.request.id})")
     return {'success': True, 'task_id': self.request.id, 'result': result}
+
+
+@celery.task(bind=True, name='quant_tasks.manual_formula')
+def quant_manual_formula_task(self, formula: str, hypothesis: str = "", actor: str = "admin",
+                              now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Wzór dodany ręcznie przez admina: to samo sito, ale wynik trafia do rejestru (generator 'manual')."""
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(service):
+        return await service.backtest_formula(formula, now, hypothesis, generator="manual")
+
+    result = run_async_task_safely(_with_service, run, wiring.research_service)
+    logger.info(f"🔬 quant manual formula od {actor}: {result['outcome']} na etapie {result['stage']} "
+                f"(ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'result': result}
+
+
+@celery.task(bind=True, name='quant_tasks.registry_promote')
+def quant_registry_promote_task(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Codziennie (_run_quant_promote): validated -> paper albo rejected / expired."""
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(service):
+        return await service.promote(now)
+
+    report = run_async_task_safely(_with_service, run, wiring.registry_service)
+    logger.info(f"🏁 quant promotion: promowane {report['promoted']}, odrzucone {len(report['rejected'])}, "
+                f"wygasłe {report['expired']}, czeka {len(report['waiting'])} (ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'report': report}

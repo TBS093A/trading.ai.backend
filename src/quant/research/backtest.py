@@ -216,6 +216,19 @@ def _quintile_spread(score: np.ndarray, ret: np.ndarray) -> float:
     return float(ret[order[-k:]].mean() - ret[order[:k]].mean())
 
 
+def score_correlation(a: np.ndarray, b: np.ndarray, rows: Sequence[int]) -> float:
+    """Średnia przekrojowa korelacja rangowa dwóch score'ów w wierszach rebalansu (min. MIN_ASSETS wspólnych
+    kontraktów w wierszu). Miara, czy nowy wzór wnosi coś ponad aktywne."""
+    values = []
+    for t in rows:
+        ok = ~np.isnan(a[t]) & ~np.isnan(b[t])
+        if ok.sum() >= 5:
+            c = correlation(rankdata(a[t][ok]), rankdata(b[t][ok]))
+            if not np.isnan(c):
+                values.append(c)
+    return float(np.mean(values)) if values else float("nan")
+
+
 def market_column(symbols: Sequence[str], market_symbol: str = "BTCUSDT") -> Optional[int]:
     symbols = list(symbols)
     return symbols.index(market_symbol) if market_symbol in symbols else None

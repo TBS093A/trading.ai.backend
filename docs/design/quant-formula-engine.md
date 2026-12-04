@@ -457,6 +457,26 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
   tak jak `trading_events`. `GET /quant/formulas/{id}/trace` pokazuje pełną historię.
 - Wzór jest niemutowalny. „Poprawka” LLM-a to nowy wzór z `parent_hash`, więc da się odtworzyć genealogię.
 
+### Implementacja (F3)
+
+- `src/quant/registry`: `TRANSITIONS` (tablica `(z, do) -> guard`), `SlotPolicy`, `RegistryService`; tabele
+  `quant_formulas`, `quant_formula_events`, `quant_outbox`. Status + zdarzenie + outbox w jednej transakcji,
+  `UPDATE ... WHERE status = <poprzedni>` chroni przed równoległą zmianą.
+- Do rejestru trafia każdy wzór, który się sparsował i przeszedł przez sito w przebiegu generatora (`baseline`,
+  `random`, `manual`, później `llm`) - jako `validated` albo `rejected`. Backtest na żądanie (`adhoc`) zapisuje
+  tylko próbę. Research oddaje werdykty przez port `VerdictSink`, nie importuje modułu registry.
+- Ponowna ocena zmienia status (`rejected/expired → validated`, `validated → rejected`). Wzór odrzucony na
+  HOLDOUT nie wraca: HOLDOUT sprawdza się **raz na wzór**, wynik jest zapamiętany w `metrics_json`.
+- Promocja (`_run_quant_promote`, codziennie 01:30 UTC): wygaszanie po 14 dniach, potem w kolejności DEV
+  Sharpe'a: bramka HOLDOUT (`sharpe_net > 0`) i `deflated_sharpe > 0,95` z bieżącym N → albo `rejected`;
+  `max_corr_active ≤ 0,7` (średnia przekrojowa korelacja rangowa score'ów w rebalansach DEV + VALIDATION,
+  wartość bezwzględna) → inaczej czeka; slot albo podmiana najsłabszego. **Jedna promocja na przebieg**, żeby
+  korelacja następnego kandydata liczyła się już z nowym aktywnym. `max_corr_active` przeniesione z
+  `backtested → validated` do promocji, bo zależy od aktualnego zestawu aktywnych.
+- `paper → live` tylko ręcznie (admin): guard 30 dni na paper i wolny slot live. Porównanie z wynikami
+  na żywo (IC live w 1σ od backtestu) dochodzi z modułem `monitor`.
+- Outbox: `formula.promoted` (→ paper, → live) i `formula.retired`. Publikację doda `execution` (F4).
+
 ---
 
 ## 10. Portfel i ryzyko

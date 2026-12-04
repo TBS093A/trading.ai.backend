@@ -7,6 +7,15 @@ GET  /quant/dsl                  specyfikacja DSL-a z rejestru operatorów: zmie
 POST /quant/formulas/validate    {"formula": "..."} -> postać kanoniczna, fingerprint, warmup i złożoność,
                                  albo błąd z pozycją w tekście. Niczego nie zapisuje (edytor na froncie).
 
+F3 - rejestr wzorów:
+GET  /quant/formulas?status=     wzory (filtr statusów po przecinku) z ostatnimi metrykami.
+GET  /quant/formulas/{id}        szczegóły + backtesty ostatniej oceny (DEV, VALIDATION, HOLDOUT).
+GET  /quant/formulas/{id}/trace  historia zdarzeń i genealogia (parent_hash, potomkowie).
+POST /quant/formulas             (admin) ręczny wzór przez to samo sito, wynik w rejestrze (202).
+POST /quant/formulas/{id}/promote  (admin) paper -> live; 409, gdy guard nie pozwala.
+POST /quant/formulas/{id}/retire   (admin) emerytura wzoru paper / live.
+POST /quant/registry/promote     (admin) przebieg promocji validated -> paper teraz (202).
+
 F2 - research (sito, księga prób, baseline'y):
 POST /quant/research/runs        (admin) {"generator": "baseline"|"random", "n", "seed"} -> task_id
                                  (Celery, analysis_queue); każdy kandydat trafia do księgi prób.
@@ -38,7 +47,7 @@ from pydantic import BaseModel, Field
 from .auth import AuthUser, require_admin, require_auth
 from .db.database_facade import DatabaseFacade
 from .db.postgresql.database_postgresql import DatabasePostgreSQL
-from .quant import formula, wiring
+from .quant import formula, registry, wiring
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +79,27 @@ async def get_research():
     return wiring.research_service(await get_db())
 
 
+async def get_registry():
+    return wiring.registry_service(await get_db())
+
+
+def _now() -> int:
+    return int(time.time() * 1000)
+
+
+def _actor(user) -> str:
+    return f"admin:{getattr(user, 'username', None) or getattr(user, 'user_id', None) or 'unknown'}"
+
+
 def _enqueue(task_name: str, **kwargs) -> str:
     from .celery_tasks import quant_tasks
 
     task, queue = {"sync": (quant_tasks.quant_market_data_sync_task, "sync_queue"),
                    "universe": (quant_tasks.quant_universe_rebuild_task, "sync_queue"),
                    "research": (quant_tasks.quant_research_run_task, "analysis_queue"),
-                   "backtest": (quant_tasks.quant_formula_backtest_task, "analysis_queue")}[task_name]
+                   "backtest": (quant_tasks.quant_formula_backtest_task, "analysis_queue"),
+                   "manual": (quant_tasks.quant_manual_formula_task, "analysis_queue"),
+                   "promote": (quant_tasks.quant_registry_promote_task, "analysis_queue")}[task_name]
     return task.apply_async(kwargs=kwargs, queue=queue).id
 
 
@@ -124,6 +147,74 @@ async def backtests(fingerprint: str, service=Depends(get_research)):
     if not rows:
         raise HTTPException(status_code=404, detail="no backtest for this formula yet")
     return {"fingerprint": fingerprint, "trial_id": rows[0]["trial_id"], "periods": rows}
+
+
+@router.post("/formulas", status_code=202)
+async def add_formula(body: BacktestIn, current_user: AuthUser = Depends(require_admin)):
+    try:
+        compiled = formula.compile_formula(body.formula)
+    except formula.FormulaError as e:
+        raise HTTPException(status_code=422, detail=e.as_dict())
+    task_id = await asyncio.to_thread(_enqueue, "manual", formula=body.formula, hypothesis=body.hypothesis,
+                                      actor=_actor(current_user))
+    return {"task_id": task_id, "fingerprint": compiled.fingerprint, "canonical": compiled.canonical}
+
+
+@router.get("/formulas")
+async def formulas(status: Optional[str] = Query(default=None, description="np. validated,paper,live"),
+                   limit: int = Query(default=100, ge=1, le=1000), offset: int = Query(default=0, ge=0),
+                   service=Depends(get_registry)):
+    statuses = [s for s in status.split(",") if s] if status else None
+    rows = await service.repo.list(statuses, limit, offset)
+    return {"formulas": [f.as_dict() for f in rows]}
+
+
+@router.get("/formulas/{formula_id}")
+async def formula_details(formula_id: int, service=Depends(get_registry), research=Depends(get_research)):
+    f = await service.repo.get(formula_id)
+    if f is None:
+        raise HTTPException(status_code=404, detail="formula not found")
+    return {**f.as_dict(), "backtests": await research.repo.backtests(f.formula_hash)}
+
+
+@router.get("/formulas/{formula_id}/trace")
+async def formula_trace(formula_id: int, service=Depends(get_registry)):
+    try:
+        return await service.trace(formula_id)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+async def _decide(action, *args):
+    try:
+        return (await action(*args)).as_dict()
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except registry.RegistryError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@router.post("/formulas/{formula_id}/promote")
+async def promote_formula(formula_id: int, current_user: AuthUser = Depends(require_admin),
+                          service=Depends(get_registry)):
+    """paper -> live: jedyna ręczna promocja (min. 30 dni na paper, wolny slot live)."""
+    return await _decide(service.promote_live, formula_id, _actor(current_user), _now())
+
+
+class RetireIn(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
+@router.post("/formulas/{formula_id}/retire")
+async def retire_formula(formula_id: int, body: RetireIn, current_user: AuthUser = Depends(require_admin),
+                         service=Depends(get_registry)):
+    return await _decide(service.retire, formula_id, _actor(current_user), body.reason, _now())
+
+
+@router.post("/registry/promote", status_code=202)
+async def run_promotion(current_user: AuthUser = Depends(require_admin)):
+    """Przebieg promocji teraz (normalnie codziennie 01:30 UTC)."""
+    return {"task_id": await asyncio.to_thread(_enqueue, "promote")}
 
 
 @router.post("/research/runs", status_code=202)
