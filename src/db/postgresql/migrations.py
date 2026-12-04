@@ -114,6 +114,27 @@ MIGRATIONS: List[Migration] = [
              AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
                              WHERE c.system_sync_job_id = system_sync_job.id)""",
     ]),
+    # Quant registry (src/quant/registry): codziennie 01:30 promocja validated -> paper (HOLDOUT, deflated
+    # Sharpe, korelacja z aktywnymi, sloty) i wygaszanie validated bez slotu.
+    Migration(8, "quant_registry_promote_cron", [
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_promote') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant formula promotion - _run_quant_promote', id, 1, 30, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_promote'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+    ]),
+    # Quant generator (src/quant/generator): codziennie 01:00 propozycje LLM-a + grupa kontrolna losowa.
+    # Wpis cron jest WYŁĄCZONY - wywołanie LLM-a kosztuje; włącza się w panelu cron po ustawieniu klucza
+    # (QUANT_LLM_PROVIDER, OPENAI_API_KEY / ANTHROPIC_API_KEY, QUANT_LLM_DAILY_BUDGET_USD).
+    Migration(9, "quant_generate_cron_disabled", [
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_generate') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant LLM formula generation - _run_quant_generate', id, 1, 0, 'UTC', FALSE
+           FROM system_sync_job WHERE process = '_run_quant_generate'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+    ]),
 ]
 
 

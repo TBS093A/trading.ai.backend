@@ -2,6 +2,7 @@ import re
 from typing import Dict, List, Type
 from .tables import *
 from ...quant.market_data.adapters.tables import QuantMarketDataTable
+from ...quant.registry.adapters.tables import QuantRegistryTable
 from ...quant.research.adapters.tables import QuantResearchTable
 import asyncpg
 import logging
@@ -60,6 +61,7 @@ class DatabasePostgreSQLFactory:
         # Moduły quant trzymają klasy tabel u siebie (src/quant/<moduł>/adapters/tables.py).
         'quant_contracts': QuantMarketDataTable,
         'quant_trials': QuantResearchTable,
+        'quant_formulas': QuantRegistryTable,
     }
     
     def __init__(self, pool: asyncpg.Pool):
@@ -165,6 +167,10 @@ class DatabasePostgreSQLFactory:
     def get_quant_research_table(self) -> QuantResearchTable:
         """Quant research: księga prób, backtesty, przebiegi generatora (src/quant/research)."""
         return self.get_table('quant_trials')
+
+    def get_quant_registry_table(self) -> QuantRegistryTable:
+        """Quant registry: wzory, historia zdarzeń, outbox (src/quant/registry)."""
+        return self.get_table('quant_formulas')
 
     def get_all_tables(self) -> Dict[str, AbstractTable]:
         """Zwraca wszystkie tabele."""

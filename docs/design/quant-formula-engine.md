@@ -437,6 +437,28 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
 - Model w konfiguracji (`QUANT_LLM_PROVIDER`, `QUANT_LLM_MODEL`) razem z `LLM_KNOWLEDGE_CUTOFF`.
   Zmiana modelu = nowa seria w rejestrze (jak `params version` w setupach).
 
+### Implementacja (F3)
+
+- Dostawca: **oba adaptery, domyślnie OpenAI** (`QUANT_LLM_PROVIDER=openai|anthropic`, decyzja 2026-12-04).
+  `OpenAIStructuredClient`: Chat Completions z `response_format` `json_schema` (strict), domyślnie `gpt-4o`.
+  `AnthropicStructuredClient`: Messages API z `output_config.format` (`json_schema`) i `effort: medium`,
+  domyślnie `claude-opus-5-5`; wymuszony `tool_choice` zwraca 400 na nowych modelach, więc structured output
+  idzie przez `output_config`. Server-side fallback przy odmowie (`fallbacks: "default"`), koszt liczony wg
+  modelu, który odpowiedział. Paczka `anthropic==2.17.0` w `tox.ini`, SDK ładowane leniwie w adapterze.
+- `BudgetGuard` sprawdza koszt dzisiejszych przebiegów (`quant_generation_runs.cost_usd`) przed wywołaniem.
+  Koszt zapisuje się także, gdy odpowiedź jest nieużywalna (odmowa, obcięcie, zły JSON).
+- `PromptContextBuilder`: spec DSL-a, aktywne wzory (hash, rodzina, DEV), ostatnie 30 prób LLM-a z powodem
+  odrzucenia (odrzucenie na VALIDATION bez liczb), reżim rynku z **30 dni przed HOLDOUT**, zadanie (połowa
+  mutacji z `parent_hash`, reszta z brakujących rodzin). `context_hash` = sha256 promptu.
+  `GET /quant/generator/context` pokazuje prompt bez wywołania.
+- Propozycje spoza schematu → próba `stage = 'schema'`; `parent_hash` spoza kontekstu → `null`.
+- Grupa kontrolna: po każdym przebiegu LLM-a tyle samo wzorów losowych (seed = dzień) przez to samo sito;
+  porównanie w `GET /quant/trials/stats` (`generators.llm` vs `generators.random`).
+- `LLM_KNOWLEDGE_CUTOFF` per model w `params_json` przebiegu (`QUANT_LLM_KNOWLEDGE_CUTOFF` nadpisuje).
+  HOLDOUT (ostatnie 60 dni) leży po dacie odcięcia obu domyślnych modeli.
+- Cron `_run_quant_generate` (01:00 UTC) jest dodany **wyłączony**: włącza się w panelu cron po ustawieniu
+  klucza i budżetu. Sekret `ANTHROPIC_API_KEY` w k8s / Jenkinsie trzeba dodać przed przełączeniem na Anthropic.
+
 ---
 
 ## 9. Rejestr i cykl życia wzoru
@@ -456,6 +478,26 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
 - Każda zmiana stanu to wiersz w `quant_formula_events` (kto / co / dlaczego / metryki w chwili decyzji),
   tak jak `trading_events`. `GET /quant/formulas/{id}/trace` pokazuje pełną historię.
 - Wzór jest niemutowalny. „Poprawka” LLM-a to nowy wzór z `parent_hash`, więc da się odtworzyć genealogię.
+
+### Implementacja (F3)
+
+- `src/quant/registry`: `TRANSITIONS` (tablica `(z, do) -> guard`), `SlotPolicy`, `RegistryService`; tabele
+  `quant_formulas`, `quant_formula_events`, `quant_outbox`. Status + zdarzenie + outbox w jednej transakcji,
+  `UPDATE ... WHERE status = <poprzedni>` chroni przed równoległą zmianą.
+- Do rejestru trafia każdy wzór, który się sparsował i przeszedł przez sito w przebiegu generatora (`baseline`,
+  `random`, `manual`, później `llm`) - jako `validated` albo `rejected`. Backtest na żądanie (`adhoc`) zapisuje
+  tylko próbę. Research oddaje werdykty przez port `VerdictSink`, nie importuje modułu registry.
+- Ponowna ocena zmienia status (`rejected/expired → validated`, `validated → rejected`). Wzór odrzucony na
+  HOLDOUT nie wraca: HOLDOUT sprawdza się **raz na wzór**, wynik jest zapamiętany w `metrics_json`.
+- Promocja (`_run_quant_promote`, codziennie 01:30 UTC): wygaszanie po 14 dniach, potem w kolejności DEV
+  Sharpe'a: bramka HOLDOUT (`sharpe_net > 0`) i `deflated_sharpe > 0,95` z bieżącym N → albo `rejected`;
+  `max_corr_active ≤ 0,7` (średnia przekrojowa korelacja rangowa score'ów w rebalansach DEV + VALIDATION,
+  wartość bezwzględna) → inaczej czeka; slot albo podmiana najsłabszego. **Jedna promocja na przebieg**, żeby
+  korelacja następnego kandydata liczyła się już z nowym aktywnym. `max_corr_active` przeniesione z
+  `backtested → validated` do promocji, bo zależy od aktualnego zestawu aktywnych.
+- `paper → live` tylko ręcznie (admin): guard 30 dni na paper i wolny slot live. Porównanie z wynikami
+  na żywo (IC live w 1σ od backtestu) dochodzi z modułem `monitor`.
+- Outbox: `formula.promoted` (→ paper, → live) i `formula.retired`. Publikację doda `execution` (F4).
 
 ---
 
@@ -730,7 +772,7 @@ Ograniczenie 600 zmienionych linii na PR wymusza podział na mniejsze kroki.
 2. **Częstotliwość rebalansu**: 24h (domyślnie) czy 4h? 4h daje więcej danych do oceny, ale ~6× wyższe koszty.
 3. **Long/short neutralny czy long-only**: neutralny jest odporniejszy na bessę; long-only prostszy
    i bez fundingu po stronie short.
-4. **Dostawca LLM**: istniejący OpenAI czy Anthropic; interfejs pozwala na oba i porównanie.
+4. ~~**Dostawca LLM**~~: rozstrzygnięte 2026-12-04 - oba adaptery, domyślnie OpenAI (sekcja 8, F3).
 5. **Holdout 60 dni i paper 30 dni**: kompromis między szybkością a wiarygodnością. Krótsze okresy
    to więcej fałszywych alarmów.
 

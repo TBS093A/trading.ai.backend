@@ -9,11 +9,23 @@ class PanelSource(Protocol):
     async def panel(self, start: int, end: int, symbols: Optional[Sequence[str]] = None) -> Any: ...
 
 
+class VerdictSink(Protocol):
+    """Odbiorca werdyktów sita (rejestr wzorów). Research nie zna modułu registry - tylko ten port."""
+
+    async def record_verdict(self, verdict: Dict[str, Any]) -> None: ...
+
+
 class ResearchRepository(Protocol):
     async def create_run(self, generator: str, as_of: int, params: Dict[str, Any], created_at: int) -> int: ...
 
     async def finish_run(self, run_id: int, status: str, n_proposed: int, n_valid: int, n_validated: int,
                          summary: Dict[str, Any], error: Optional[str], finished_at: int) -> None: ...
+
+    async def update_run_llm(self, run_id: int, provider: str, model: str, context_hash: str,
+                             prompt_tokens: Optional[int], output_tokens: Optional[int],
+                             cost_usd: Optional[float]) -> None: ...
+
+    async def llm_cost_since(self, start_ms: int) -> float: ...
 
     async def ledger(self) -> Dict[str, Optional[float]]:
         """Księga prób: fingerprint -> sr_period DEV ostatniej oceny (None, gdy nie policzono)."""

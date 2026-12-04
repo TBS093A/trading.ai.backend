@@ -125,10 +125,24 @@ class QuantResearchTable(AbstractTable):
                     summary_json = $6::jsonb, error = $7, finished_at = $8 WHERE id = $1""",
                 run_id, status, n_proposed, n_valid, n_validated, _json(summary), error, finished_at)
 
+    async def update_run_llm(self, run_id: int, provider: str, model: str, context_hash: str,
+                             prompt_tokens: Optional[int], output_tokens: Optional[int],
+                             cost_usd: Optional[float]) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE quant_generation_runs SET provider = $2, model = $3, context_hash = $4,
+                    prompt_tokens = $5, output_tokens = $6, cost_usd = $7 WHERE id = $1""",
+                run_id, provider, model, context_hash, prompt_tokens, output_tokens, cost_usd)
+
+    async def llm_cost_since(self, start_ms: int) -> float:
+        rows = await self._fetch(
+            "SELECT COALESCE(sum(cost_usd), 0) AS cost FROM quant_generation_runs WHERE created_at >= $1", start_ms)
+        return float(rows[0]["cost"])
+
     async def runs(self, limit: int, offset: int) -> List[Dict[str, Any]]:
         rows = await self._fetch(
             """SELECT id, created_at, finished_at, generator, provider, model, as_of, status, n_proposed, n_valid,
-                      n_validated, params_json, error
+                      n_validated, prompt_tokens, output_tokens, cost_usd::float AS cost_usd, params_json, error
             FROM quant_generation_runs ORDER BY id DESC LIMIT $1 OFFSET $2""", limit, offset)
         return [_row(r) for r in rows]
 

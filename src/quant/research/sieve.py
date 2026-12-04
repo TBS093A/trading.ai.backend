@@ -22,6 +22,8 @@ from .protocol import Periods, Spec, Thresholds
 class Candidate:
     formula: str
     hypothesis: str = ""
+    family: Optional[str] = None                                          # momentum | reversal | ... (LLM)
+    parent_hash: Optional[str] = None                                     # mutacja istniejącego wzoru
     compiled: Optional[CompiledFormula] = None
     metrics: Dict[str, Dict[str, Any]] = field(default_factory=dict)     # okres -> metryki
     sr_period: Optional[float] = None                                     # DEV, do księgi prób

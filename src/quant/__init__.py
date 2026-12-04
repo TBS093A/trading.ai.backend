@@ -10,6 +10,8 @@ Moduły (każdy ma własne tabele quant_* i publiczne API tylko w swoim __init__
 - portfolio   - score'y -> wagi docelowe (ta sama funkcja w backteście i na żywo) (faza F2)
 - research    - backtest, metryki, protokół DEV / VALIDATION / HOLDOUT, deflated Sharpe, sito z księgą
                 prób, baseline'y (faza F2)
+- registry    - rejestr wzorów i cykl życia, promocja z HOLDOUT, sloty, outbox (faza F3)
+- generator   - propozycje LLM-a (OpenAI / Anthropic), kontekst promptu, limit kosztu (faza F3)
 - wiring     - składanie zależności (composition root) dla tasków Celery i kontrolerów REST
 
 Żaden moduł quant nie czyta danych harmoników (wzorce, setupy, confluences, model strength).
