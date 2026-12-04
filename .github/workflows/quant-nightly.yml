@@ -8,7 +8,13 @@
 #                 (time-varying universe, HOLDOUT never loaded). Report only, never fails on results.
 #   review      - Claude reads both reports (and the last closed review with its comments) and opens an
 #                 issue labelled quant-review. Skipped while such an issue is open, when the reports did
-#                 not change since the last review, or without the ANTHROPIC_API_KEY secret.
+#                 not change since the last review, or without Anthropic credentials.
+#                 Credentials: Workload Identity Federation (preferred - no long-lived key; GitHub's
+#                 OIDC token is exchanged for a short-lived Anthropic token) through the repository
+#                 VARIABLES ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID (+ optional
+#                 ANTHROPIC_SERVICE_ACCOUNT_ID, ANTHROPIC_WORKSPACE_ID - IDs, not secrets), or the
+#                 ANTHROPIC_API_KEY secret as a fallback. The federation rule must be pinned to
+#                 repo:<owner>/trading.ai.backend:ref:refs/heads/master, audience https://api.anthropic.com.
 #
 # Dependencies come from tox (env quant-nightly = the unit-tests deps), so the reports run the same
 # code paths as production. Archives are cached between runs (a closed month never changes).
@@ -112,10 +118,15 @@ jobs:
     permissions:
       contents: read
       issues: write
+      id-token: write                       # GitHub OIDC token for the Anthropic federation exchange
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       LABEL: quant-review
+      WIF_RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      WIF_ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      WIF_ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      WIF_WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -128,7 +139,7 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true            # a failed job may have left no report - the review says so
         with: { pattern: quant-*, path: . }
-      # Gate: no secret -> skip; an open review issue -> skip (the team has not processed it yet);
+      # Gate: no credentials -> skip; an open review issue -> skip (the team has not processed it yet);
       # reports identical to the last review (fingerprint in its body) -> skip unless force_review.
       - name: gate
         id: gate
@@ -143,7 +154,13 @@ jobs:
             echo "LLM review skipped: $1" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           }
-          [ "$HAS_KEY" = "true" ] || skip "no ANTHROPIC_API_KEY secret"
+          if [ -n "$WIF_RULE" ] && [ -n "$WIF_ORG" ]; then
+            echo "auth=federation" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_KEY" = "true" ]; then
+            echo "auth=key" >> "$GITHUB_OUTPUT"
+          else
+            skip "no Anthropic credentials (variables ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID, or secret ANTHROPIC_API_KEY)"
+          fi
           gh label create "$LABEL" --repo "$REPO" --color 5319e7 \
             --description "LLM review of the nightly quant reports" --force > /dev/null
           open=$(gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 1 --json number -q '.[0].number // empty')
@@ -167,10 +184,26 @@ jobs:
       - name: review and open the issue
         if: steps.gate.outputs.skip == 'false'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AUTH: ${{ steps.gate.outputs.auth }}
+          KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # Export only the variables in use: the SDK treats an empty ANTHROPIC_* variable as set, and an
+          # API key outranks federation.
+          if [ "$AUTH" = "federation" ]; then
+            # fetched right before the call: the GitHub token is valid ~5 min, the SDK exchanges it once
+            # for a short-lived Anthropic token
+            export ANTHROPIC_IDENTITY_TOKEN_FILE="$RUNNER_TEMP/anthropic-oidc.jwt"
+            curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" \
+              | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE"
+            export ANTHROPIC_FEDERATION_RULE_ID="$WIF_RULE" ANTHROPIC_ORGANIZATION_ID="$WIF_ORG"
+            [ -z "$WIF_ACCOUNT" ] || export ANTHROPIC_SERVICE_ACCOUNT_ID="$WIF_ACCOUNT"
+            [ -z "$WIF_WORKSPACE" ] || export ANTHROPIC_WORKSPACE_ID="$WIF_WORKSPACE"
+          else
+            export ANTHROPIC_API_KEY="$KEY"
+          fi
           tox -q -e quant-nightly -- src.quant.review issue --out quant-review \
             --previous quant-review/previous.md --run-url "$RUN_URL"
           url=$(gh issue create --repo "$REPO" --label "$LABEL" \
