@@ -39,6 +39,9 @@ class TestPointsKey(unittest.TestCase):
         columns = index_sql[index_sql.index("(", index_sql.index(" ON ")) + 1: index_sql.rindex(")")]
         self.assertEqual(norm(columns), norm(Table.POINTS_KEY))
 
+    def test_aliased_key_is_the_index_key_with_t_prefix(self):
+        self.assertEqual(norm(Table.POINTS_KEY_T).replace("t.", ""), norm(Table.POINTS_KEY))
+
     def test_old_engine_rule_ignores_unversioned_rows(self):
         rule = Table(mock.MagicMock()).cleanup_rules()[0]
         self.assertIn("engine_version IS NOT NULL", rule.where)
@@ -114,6 +117,18 @@ class TestTableQueries(unittest.TestCase):
         args = conn.fetch.await_args.args
         self.assertEqual(args[1:4], ([1], ["1h"], [-1]))
         self.assertEqual(found[Table.points_key(row)]["ta_object_json"], {"pattern_type": "abcd"})
+
+    def test_existing_lookup_qualifies_columns_shared_with_unnest(self):
+        # Prod: 'column reference "asset_id" is ambiguous' - fetch_all połykał błąd i zwracał [],
+        # więc każda formacja wyglądała na nową i była przepisywana przy każdym syncu.
+        conn = FakeConn()
+        asyncio.run(Table(FakePool(conn)).get_existing_by_points([pattern()]))
+        sql = conn.fetch.await_args.args[0]
+        for col in ("asset_id", "interval"):
+            bare = re.findall(rf"(?<![\w.]){col}\b", sql)
+            # jedyne gołe wystąpienie: definicja kolumny w AS k(asset_id, interval, ...)
+            self.assertEqual(len(bare), 1, f"niekwalifikowane {col} w: {sql}")
+            self.assertRegex(sql, rf"AS k\([^)]*\b{col}\b")
 
     def test_upsert_serialises_and_keeps_confluences_when_missing(self):
         conn = FakeConn()
