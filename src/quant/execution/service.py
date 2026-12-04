@@ -11,6 +11,9 @@ Dla każdego konta (Template Method - kroki stałe, miejsce wykonania wymienne p
 5. guardy; 'halt' = rebalans 'skipped' / 'failed' + zdarzenie + alert w outboxie;
 6. plan_rebalance -> zlecenia (redukcje najpierw) -> venue -> rebalans done | partial | failed;
 7. wycena pozycji, gotówka, snapshot kapitału (trading_equity), kill switch po max drawdown.
+
+Przy kroku 4 konto jest porównywane z modelem za miniony okres (tracking.py): wynik wag docelowych
+poprzedniego rebalansu vs faktyczna zmiana kapitału; trwały rozjazd = alert tracking.divergence.
 """
 
 import logging
@@ -25,6 +28,7 @@ from .domain import FINAL_STATUSES, FormulaAccountSettings, Position
 from .guards import GuardContext, run_guards
 from .plan import plan_rebalance
 from .ports import AccountRepository, ActiveFormulas, AlphaSource, ExecutionRepository, ExecutionVenue, Outbox
+from .tracking import TRACKED_STATUSES, divergence, period_tracking, tracking_summary
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +88,9 @@ class ExecutionService:
 
         # funding za okres od poprzedniego rebalansu (pozycje trzymane w tym czasie); wznowiony przebieg
         # już go naliczył. Na giełdzie funding nalicza giełda (jest w saldzie).
+        previous = await self.repo.last_rebalance(account["id"], before=at)
         funding = {}
         if venue.simulates_funding and not existing:
-            previous = await self.repo.last_rebalance(account["id"], before=at)
             funding = self._funding(panel, positions, previous["at"] if previous else None, at)
         if funding:
             for sym, amount in funding.items():
@@ -97,6 +101,8 @@ class ExecutionService:
         equity = cash + sum(p.unrealized(prices.get(p.symbol, p.avg_price)) for p in positions.values())
         current = np.array([positions[s].qty * prices[s] / equity if s in positions and s in prices and equity > 0
                             else 0.0 for s in panel.symbols])
+        # konto vs model za okres od poprzedniego rebalansu (przed handlem w tym slocie)
+        tracking = await self._tracking(account, previous, panel, t, at, equity) if not existing else None
 
         scored, scores = await self._scores(formulas, panel, t, account["id"], now_ms)
         icirs = await self.alphas.icirs([f.id for f in scored]) if (self.alphas and scored) else {}
@@ -120,7 +126,13 @@ class ExecutionService:
                 "margin_scaled": targets.get("margin_scaled"),
                 # ekspozycja wag na faktory (z-score ekspozycji); ~0 = neutralizacja zadziałała
                 "factor_exposure": targets.get("factor_exposure") or {}}
+        if existing:
+            # wznowiony przebieg: kapitał już po części zleceń, tracking zostaje z pierwszej próby
+            tracking = ((await self.repo.target_at(account["id"], at)) or {}).get("meta_json", {}).get("tracking")
+        meta["tracking"] = tracking
         await self.repo.save_target(account["id"], at, weights, formulas_info, meta)
+        if tracking is not None:
+            await self._check_tracking(account, at, tracking["diff"], settings, now_ms)
 
         universe_now = panel.universe[t]
         coverage = float((~np.isnan(panel.fields["close"][t]) & universe_now).sum() / universe_now.sum()) \
@@ -239,6 +251,32 @@ class ExecutionService:
             panel.universe[t] = np.array([s in member_set for s in panel.symbols])
         return panel, t
 
+    async def _tracking(self, account: Dict[str, Any], previous: Optional[Dict[str, Any]], panel, t: int, at: int,
+                        equity_before: float) -> Optional[Dict[str, Any]]:
+        """Model (wagi docelowe z poprzedniego rebalansu) vs realizacja konta za okres previous -> at."""
+        if previous is None or previous.get("status") not in TRACKED_STATUSES:
+            return None
+        target = await self.repo.target_at(account["id"], previous["at"])
+        if not target:
+            return None
+        equity_after = await self.accounts.equity_before(account["id"], previous["at"])
+        return period_tracking(target.get("weights_json") or {}, panel,
+                               (target.get("meta_json") or {}).get("bar_time"), t, previous["at"], at,
+                               equity_after, equity_before)
+
+    async def _check_tracking(self, account: Dict[str, Any], at: int, diff: float,
+                              settings: FormulaAccountSettings, now_ms: int) -> None:
+        s = settings.execution.tracking
+        history = await self.repo.rebalances(account["id"], s.window, 0)
+        diffs = [((r.get("summary_json") or {}).get("tracking") or {}).get("diff")
+                 for r in sorted(history, key=lambda r: r["at"]) if r["at"] < at] + [diff]
+        alert = divergence(diffs, s)
+        if alert:
+            await self.accounts.log_event(account["id"], "tracking_divergence",
+                                          f"konto vs model: średnio {alert['mean_abs_diff_pct']}% na okres "
+                                          f"(próg {alert['threshold_pct']}%)", data=alert, market_time=at)
+            await self._alert("tracking.divergence", {"account_id": account["id"], "at": at, **alert}, now_ms)
+
     @staticmethod
     def _prices(panel, t: int) -> Dict[str, float]:
         close = panel.fields["close"]
@@ -308,3 +346,11 @@ class ExecutionService:
 
     async def history(self, account_id: int, limit: int, offset: int) -> List[Dict[str, Any]]:
         return await self.repo.rebalances(account_id, limit, offset)
+
+    async def tracking(self, account_id: int, limit: int) -> Dict[str, Any]:
+        """Seria konto vs model z ostatnich `limit` rebalansów (od najstarszego) i podsumowanie."""
+        rows = sorted(await self.repo.rebalances(account_id, limit, 0), key=lambda r: r["at"])
+        series = [{"at": r["at"], **{k: tr[k] for k in ("prev_at", "model", "model_price", "model_funding",
+                                                         "realized", "diff")}}
+                  for r in rows if (tr := (r.get("summary_json") or {}).get("tracking"))]
+        return {"series": series, "summary": tracking_summary(series)}

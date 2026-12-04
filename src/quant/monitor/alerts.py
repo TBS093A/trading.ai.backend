@@ -2,7 +2,7 @@
 Alerty e-mail z quant_outbox (Observer przez transactional outbox, sekcja 12 projektu).
 
 Zdarzenia: formula.promoted, formula.retired, formula.retire_suggested (live), rebalance.failed,
-stale_data, daily_loss, turnover_spike, kill_switch. Jeden mail zbiorczy (tekst + HTML z szablonu
+stale_data, daily_loss, turnover_spike, kill_switch, tracking.divergence, reconcile.mismatch. Jeden mail zbiorczy (tekst + HTML z szablonu
 src/templates/email/quant_alerts.html, motyw jak alerty setupów) na przebieg do adresów z
 QUANT_ALERT_EMAILS (po przecinku), wysyłka przez SMTP_* (jak alerty setupów). Bez SMTP albo adresów
 zdarzenia czekają w outboxie (nic nie jest oznaczane jako opublikowane), jak w src/harmonic_alerts.py.
@@ -24,6 +24,8 @@ SUBJECTS = {
     "daily_loss": "daily loss limit - rebalance halted",
     "turnover_spike": "turnover spike",
     "kill_switch": "kill switch",
+    "tracking.divergence": "account diverges from model",
+    "reconcile.mismatch": "exchange / database mismatch after rebalance",
 }
 
 
@@ -45,7 +47,7 @@ def describe(event: Dict[str, Any]) -> str:
 TOPIC_TONE = {   # topic -> klucz koloru z motywu maili (harmonic_alerts.THEME)
     "formula.promoted": "green", "formula.retired": "orange", "formula.retire_suggested": "yellow",
     "rebalance.failed": "red", "stale_data": "red", "daily_loss": "red", "turnover_spike": "yellow",
-    "kill_switch": "red",
+    "kill_switch": "red", "tracking.divergence": "yellow", "reconcile.mismatch": "red",
 }
 
 

@@ -211,3 +211,7 @@ class QuantExecutionTable(AbstractTable):
         rows = await self._fetch(
             "SELECT * FROM quant_targets WHERE account_id = $1 ORDER BY at DESC LIMIT 1", account_id)
         return _row(rows[0]) if rows else None
+
+    async def target_at(self, account_id: int, at: int) -> Optional[Dict[str, Any]]:
+        rows = await self._fetch("SELECT * FROM quant_targets WHERE account_id = $1 AND at = $2", account_id, at)
+        return _row(rows[0]) if rows else None

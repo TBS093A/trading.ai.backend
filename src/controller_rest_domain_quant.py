@@ -344,6 +344,13 @@ async def formula_account_rebalances(account_id: int, limit: int = Query(default
     return {"rebalances": await service.history(account_id, limit, offset)}
 
 
+@router.get("/accounts/{account_id}/tracking")
+async def formula_account_tracking(account_id: int, limit: int = Query(default=90, ge=2, le=1000),
+                                   service=Depends(get_execution)):
+    """Konto vs model: wynik wag docelowych vs faktyczna zmiana kapitału, okres po okresie."""
+    return await service.tracking(account_id, limit)
+
+
 @router.get("/accounts/{account_id}/fills")
 async def formula_account_fills(account_id: int, limit: int = Query(default=100, ge=1, le=1000),
                                 offset: int = Query(default=0, ge=0), service=Depends(get_execution)):
