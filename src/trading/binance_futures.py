@@ -240,6 +240,19 @@ class BinanceFuturesExchange:
                              float(row.get("markPrice", 0)), float(row.get("unRealizedProfit", 0)),
                              int(float(row.get("leverage", 0) or 0)), str(row.get("marginType", "")).lower())
 
+    async def all_positions(self) -> Dict[str, PositionState]:
+        """Niezerowe pozycje netto na wszystkich symbolach (rekoncyliacja portfela wzorów quant)."""
+        out = {}
+        for row in await self.client.request("GET", "/fapi/v2/positionRisk"):
+            amount = float(row.get("positionAmt", 0) or 0)
+            if amount and row.get("positionSide", "BOTH") == "BOTH":
+                out[row["symbol"]] = PositionState(amount, float(row.get("entryPrice", 0)),
+                                                   float(row.get("markPrice", 0)),
+                                                   float(row.get("unRealizedProfit", 0)),
+                                                   int(float(row.get("leverage", 0) or 0)),
+                                                   str(row.get("marginType", "")).lower())
+        return out
+
     async def prepare(self, symbol: str, leverage: int) -> None:
         """One-way mode, margin isolated i dźwignia przed pierwszym wejściem na symbolu (raz na przebieg)."""
         sym = futures_symbol(symbol)

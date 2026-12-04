@@ -221,6 +221,12 @@ async def create_account(request: AccountIn = Body(...), current_user: AuthUser 
     if request.exchange in binance_futures.LIVE_EXCHANGES:
         if not binance_futures.credentials_configured(request.exchange):
             raise HTTPException(status_code=422, detail=f"{request.exchange}: brak klucza API w konfiguracji serwera")
+        quant = [a for a in await (await _table()).list_accounts(enabled_only=True)
+                 if a["exchange"] == request.exchange and a.get("strategy") == "formula"]
+        if quant:
+            # pozycja netto na symbolu jest wspólna dla klucza API - konto wzorów musi mieć giełdę dla siebie
+            raise HTTPException(status_code=409, detail=f"{request.exchange}: klucz używa konto wzorów "
+                                                        f"#{quant[0]['id']}")
         try:
             starting_equity = await binance_futures.from_env(request.exchange).balance()
         except Exception as e:

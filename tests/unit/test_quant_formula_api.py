@@ -138,6 +138,10 @@ class FakeTradingTable:
     def __init__(self):
         self.created = []
         self.events = []
+        self.accounts = []
+
+    async def list_accounts(self, enabled_only=False):
+        return list(self.accounts)
 
     async def create_account(self, name, exchange, starting_equity, entry_mode, risk, filters, strategy="setups"):
         self.created.append((name, exchange, starting_equity, risk, strategy))
@@ -185,7 +189,7 @@ class TestFormulaAccountsApi(unittest.TestCase):
         self.assertEqual(self.table.events, ["account_created"])
 
     def test_unknown_settings_rejected(self):
-        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"leverage": 5}})
+        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"hedge_mode": True}})
         self.assertEqual(r.status_code, 422)
         self.assertEqual(self.table.created, [])
 
@@ -193,3 +197,35 @@ class TestFormulaAccountsApi(unittest.TestCase):
         self.assertEqual(self.client.post("/quant/rebalance").status_code, 202)
         self.assertEqual(self.client.post("/quant/monitor").status_code, 202)
         self.assertEqual([n for n, _ in self.enqueued], ["rebalance", "monitor"])
+
+
+class TestTestnetFormulaAccountApi(TestFormulaAccountsApi):
+    def setUp(self):
+        super().setUp()
+        self._balance = quant_api._exchange_balance
+
+        async def balance(exchange):
+            return 7_500.0
+
+        quant_api._exchange_balance = balance
+
+    def tearDown(self):
+        quant_api._exchange_balance = self._balance
+        super().tearDown()
+
+    def test_testnet_account_starts_from_wallet_balance(self):
+        r = self.client.post("/quant/accounts", json={"name": "tn", "exchange": "binance_futures_testnet",
+                                                      "settings": {"leverage": 3}})
+        self.assertEqual(r.status_code, 201, r.text)
+        name, exchange, equity, risk, strategy = self.table.created[0]
+        self.assertEqual((exchange, equity, strategy, risk["leverage"]), ("binance_futures_testnet", 7_500.0, "formula", 3))
+
+    def test_exchange_must_be_free_and_mainnet_disabled(self):
+        self.table.accounts = [{"id": 4, "exchange": "binance_futures_testnet", "strategy": "setups"}]
+        r = self.client.post("/quant/accounts", json={"name": "tn", "exchange": "binance_futures_testnet"})
+        self.assertEqual(r.status_code, 409)
+        r = self.client.post("/quant/accounts", json={"name": "mn", "exchange": "binance_futures"})
+        self.assertEqual(r.status_code, 422)
+        r = self.client.post("/quant/accounts", json={"name": "lv", "settings": {"leverage": 20}})
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(self.table.created, [])

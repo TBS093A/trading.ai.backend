@@ -12,7 +12,8 @@ Moduły (każdy ma własne tabele quant_* i publiczne API tylko w swoim __init__
                 prób, baseline'y (faza F2)
 - registry    - rejestr wzorów i cykl życia, promocja z HOLDOUT, sloty, outbox (faza F3)
 - generator   - propozycje LLM-a (OpenAI / Anthropic), kontekst promptu, limit kosztu (faza F3)
-- execution   - rebalans kont strategy='formula': plan zleceń, guardy, PaperVenue, pozycje netto (faza F4)
+- execution   - rebalans kont strategy='formula': plan zleceń, guardy, PaperVenue (F4), BinanceVenue z
+                rekoncyliacją (testnet, F5), pozycje netto
 - monitor     - realne IC aktywnych wzorów, reguły emerytury, raport real vs backtest, alerty z outboxu (F4)
 - wiring     - składanie zależności (composition root) dla tasków Celery i kontrolerów REST
 

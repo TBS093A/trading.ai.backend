@@ -556,6 +556,7 @@ class TestLiveApi(unittest.TestCase):
         self.table.log_event = mock.AsyncMock()
         self.table.stats = mock.AsyncMock(return_value={"closed": 0})
         self.table.positions = mock.AsyncMock(return_value=[])
+        self.table.list_accounts = mock.AsyncMock(return_value=[])
         factory = mock.MagicMock()
         factory.get_trading_table.return_value = self.table
         p = mock.patch.object(trading_api, "get_db", mock.AsyncMock(
@@ -586,6 +587,15 @@ class TestLiveApi(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.table.create_account.await_args.args[2], 5_000.0)
         self.assertIn("binance_futures_testnet", self.client.get("/trading/risk/fields").json()["exchanges"])
+
+    def test_exchange_used_by_formula_account_is_refused(self):
+        env = {"BINANCE_FUTURES_TESTNET_API_KEY": KEY, "BINANCE_FUTURES_TESTNET_API_SECRET": SECRET}
+        self.table.list_accounts = mock.AsyncMock(return_value=[
+            {"id": 7, "exchange": "binance_futures_testnet", "strategy": "formula"}])
+        with mock.patch.dict(os.environ, env):
+            r = self.client.post("/trading/accounts", json={"name": "t", "exchange": "binance_futures_testnet"})
+        self.assertEqual(r.status_code, 409)
+        self.table.create_account.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -260,22 +260,47 @@ async def get_monitor():
 class FormulaAccountIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     starting_equity: float = Field(default=10_000.0, gt=0, le=1e9)
+    exchange: str = Field(default="paper", description="paper | binance_futures_testnet "
+                                                       "(| binance_futures z QUANT_ALLOW_MAINNET)")
     settings: dict = Field(default_factory=dict, description="PortfolioSettings + ExecutionSettings + "
                                                              "formula_statuses; brakujące = domyślne")
+
+
+async def _exchange_balance(exchange: str) -> float:
+    from .trading import binance_futures
+    return await binance_futures.from_env(exchange).balance()
 
 
 @router.post("/accounts", status_code=201)
 async def create_formula_account(body: FormulaAccountIn, current_user: AuthUser = Depends(require_admin),
                                  db=Depends(get_db)):
-    """Konto paper strategy='formula' - handluje portfelem aktywnych wzorów (rebalans 00:05 UTC)."""
+    """Konto strategy='formula' - handluje portfelem aktywnych wzorów (rebalans 00:05 UTC). Na giełdzie
+    kapitał startowy = saldo portfela, a klucz API giełdy nie może być używany przez inne aktywne konto
+    (pozycja netto na symbolu jest wspólna)."""
     settings = execution.FormulaAccountSettings.from_dict(body.settings)
     unknown = set(body.settings) - set(settings.as_dict())
     if unknown:
         raise HTTPException(status_code=422, detail=f"unknown settings: {sorted(unknown)}")
+    if not 1 <= settings.execution.leverage <= 5:
+        raise HTTPException(status_code=422, detail="leverage must be between 1 and 5")
+    if body.exchange not in wiring.formula_exchanges():
+        raise HTTPException(status_code=422, detail=f"exchange {body.exchange} is not enabled for formula accounts")
     table = db.get_factory().get_trading_table()
+    starting_equity = body.starting_equity
+    if body.exchange != "paper":
+        others = [a for a in await table.list_accounts(enabled_only=True) if a["exchange"] == body.exchange]
+        if others:
+            raise HTTPException(status_code=409, detail=f"{body.exchange} is already used by account "
+                                                        f"#{others[0]['id']} - formula accounts need their own key")
+        try:
+            starting_equity = await _exchange_balance(body.exchange)
+        except Exception as e:
+            raise HTTPException(status_code=422, detail=f"{body.exchange}: {e}")
+        if not starting_equity > 0:
+            raise HTTPException(status_code=422, detail=f"{body.exchange}: wallet balance is zero")
     try:
-        account = await table.create_account(body.name, "paper", body.starting_equity, "touch", settings.as_dict(),
-                                             {}, strategy="formula")
+        account = await table.create_account(body.name, body.exchange, starting_equity, "touch",
+                                             settings.as_dict(), {}, strategy="formula")
     except Exception as e:
         if "unique" in str(e).lower():
             raise HTTPException(status_code=409, detail="account name already exists")

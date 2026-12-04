@@ -86,6 +86,10 @@ class ExecutionSettings:
     turnover_spike: float = 2.0          # chciany obrót > spike * max_turnover -> alert, wykonanie przycięte
     daily_loss_limit_pct: float = 2.0
     max_drawdown_stop_pct: float = 15.0  # od szczytu kapitału -> kill switch konta
+    # giełda (testnet / live)
+    leverage: int = 2                    # dźwignia na symbol, margin isolated
+    margin_buffer: float = 0.95          # wartość brutto portfela <= saldo * dźwignia * bufor
+    max_fill_deviation_pct: float = 2.0  # wypełnienie dalej od ceny odniesienia -> zdarzenie fill_deviation
 
     @classmethod
     def from_dict(cls, data: Optional[Dict]) -> "ExecutionSettings":
