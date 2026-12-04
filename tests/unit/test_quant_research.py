@@ -18,9 +18,12 @@ from src.quant.research.protocol import DAY_MS, MaxMetric, MinMetric, SameSign
 from src.quant.research.sieve import Candidate, first_universe_time
 from src.quant.research.stats import deflated_sharpe, expected_max_sharpe, newey_west_t, norm_cdf, norm_ppf
 from src.quant.formula import compile_formula
+from src.quant.risk import RiskSettings
 
 START = 1_577_836_800_000          # 2020-01-01 00:00 UTC
 SYMBOLS = ("BTCUSDT",) + tuple(f"C{i:02d}USDT" for i in range(11))
+# testy mechaniki silnika (koszty, funding, przyczynowość) - bez neutralizacji faktorów (test_quant_risk.py)
+PLAIN = BacktestSettings(risk=RiskSettings(factors=()))
 
 
 def synthetic_panel(days=420, seed=7, persistence=0.97, drift_sd=0.01, noise=0.005, funding=0.0001):
@@ -100,14 +103,14 @@ class TestBacktest(unittest.TestCase):
         close, open_ = p.fields["close"], p.fields["open"]
         past = close / open_ - 1
         future = np.vstack([open_[25:] / open_[1:-24] - 1, np.full((25, len(SYMBOLS)), np.nan)])
-        ic_past = np.nanmean(run_backtest(past, p).rank_ic)
-        ic_future = np.nanmean(run_backtest(future, p).rank_ic)
+        ic_past = np.nanmean(run_backtest(past, p, PLAIN).rank_ic)
+        ic_future = np.nanmean(run_backtest(future, p, PLAIN).rank_ic)
         self.assertLess(abs(ic_past), 0.1)
         self.assertGreater(ic_future, 0.95)
 
     def test_constant_signal_pays_costs_once(self):
         score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(self.panel.times), 1))
-        settings = BacktestSettings(costs=CostModel(fee=0.001, slippage=0.0))
+        settings = BacktestSettings(costs=CostModel(fee=0.001, slippage=0.0), risk=RiskSettings(factors=()))
         r = run_backtest(score, self.panel, settings)
         self.assertAlmostEqual(r.turnover[0], 1.0, places=6)
         self.assertTrue(np.allclose(r.turnover[1:], 0.0))
@@ -117,12 +120,12 @@ class TestBacktest(unittest.TestCase):
         """Funding dodatni i jednakowy: portfel neutralny (suma wag 0) płaci tyle, ile dostaje."""
         p = synthetic_panel(days=60, funding=0.001)
         score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(p.times), 1))
-        r = run_backtest(score, p)
+        r = run_backtest(score, p, PLAIN)
         np.testing.assert_allclose(r.funding, 0.0, atol=1e-12)
         long_only = p.fields["funding"].copy()
         long_only[:, :6] = 0.0                                  # płacą tylko kontrakty z górnej połowy
         p2 = Panel(p.times, p.symbols, {**p.fields, "funding": long_only}, p.universe)
-        r2 = run_backtest(score, p2)
+        r2 = run_backtest(score, p2, PLAIN)
         # 3 rozliczenia na dobę, longi (górna połowa, 0.5 gross) płacą 0.001 każde
         np.testing.assert_allclose(r2.funding, -0.5 * 0.001 * 3, rtol=1e-6)
 
@@ -244,7 +247,7 @@ class TestSieve(unittest.TestCase):
     def test_baselines_and_random_compile(self):
         for _, text in HAND_WRITTEN:
             compile_formula(text)
-        self.assertEqual(len(HAND_WRITTEN), 15)
+        self.assertEqual(len(HAND_WRITTEN), 17)
         first, second = random_candidates(5, seed=3), random_candidates(5, seed=3)
         self.assertEqual(first, second)
         for _, text in first:
@@ -323,16 +326,17 @@ class TestResearchService(unittest.TestCase):
 
     def test_baseline_run_records_every_trial(self):
         s = self.service()
+        n = len(HAND_WRITTEN)
         report = run(s.run("baseline", self.now))
-        self.assertEqual(report["candidates"], 15)
-        self.assertEqual(len(s.repo.trials_), 15)
+        self.assertEqual(report["candidates"], n)
+        self.assertEqual(len(s.repo.trials_), n)
         self.assertEqual(s.repo.runs_[1]["status"], "done")
-        self.assertEqual(sum(report["rejected_at"].values()), 15)
+        self.assertEqual(sum(report["rejected_at"].values()), n)
         self.assertEqual({b["period"] for b in s.repo.backtests_}, {"dev", "validation"})
         # ponowny przebieg baseline'ów: nowe próby, ale N (różne wzory) bez zmian
         run(s.run("baseline", self.now))
-        self.assertEqual(len(s.repo.trials_), 30)
-        self.assertEqual(len(run(s.repo.ledger())), 15)
+        self.assertEqual(len(s.repo.trials_), 2 * n)
+        self.assertEqual(len(run(s.repo.ledger())), n)
 
     def test_random_run_dedupes_against_ledger(self):
         s = self.service()

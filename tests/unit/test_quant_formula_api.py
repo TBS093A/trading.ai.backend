@@ -193,6 +193,17 @@ class TestFormulaAccountsApi(unittest.TestCase):
         self.assertEqual(r.status_code, 422)
         self.assertEqual(self.table.created, [])
 
+    def test_unknown_risk_factor_rejected(self):
+        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"neutralize": ["moon_phase"]}})
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("moon_phase", r.json()["detail"])
+        self.assertEqual(self.table.created, [])
+
+    def test_risk_factors_listed(self):
+        body = self.client.get("/quant/risk/factors").json()
+        self.assertIn("market", [f["name"] for f in body["factors"]])
+        self.assertEqual(body["default"], ["market"])
+
     def test_rebalance_and_monitor_enqueue(self):
         self.assertEqual(self.client.post("/quant/rebalance").status_code, 202)
         self.assertEqual(self.client.post("/quant/monitor").status_code, 202)

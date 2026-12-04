@@ -19,6 +19,7 @@ import numpy as np
 
 from ..formula import compile_formula, evaluate
 from ..registry.domain import ACTIVE, LIVE, PAPER
+from ..risk import ExposureCache
 from ..research.backtest import (HOUR_MS, BacktestSettings, market_column, rebalance_rows, run_backtest,
                                  score_correlation)
 from .rules import (MonitorSettings, correlation_victims, drawdown_rule, ic_rule, max_drawdown, realized_icir)
@@ -70,12 +71,13 @@ class MonitorService:
             return {"formulas": len(actives), "retired": [], "suggested": [], "error": "empty universe"}
 
         scores, reasons, updated = {}, {}, {}
+        exposures = ExposureCache(panel, self.backtest.risk)       # wspólne dla wszystkich aktywnych wzorów
         for f in actives:
             if f.id not in compiled:
                 continue
             score = evaluate(compiled[f.id].node, panel)
             scores[f.id] = score
-            result = run_backtest(score, panel, self.backtest, market_column(panel.symbols))
+            result = run_backtest(score, panel, self.backtest, market_column(panel.symbols), exposures)
             since = await self.repo.first_day(f.id) or f.status_changed_at
             live = result.times >= since
             rows = [{"day": int(result.times[i]), "ic": _f(result.ic[i]), "rank_ic": _f(result.rank_ic[i]),

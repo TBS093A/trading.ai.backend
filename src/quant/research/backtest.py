@@ -2,7 +2,9 @@
 Backtest przekrojowy (sekcja 6 projektu) - czyste funkcje na numpy.
 
 Dla każdej chwili rebalansu (świeca t zamyka się o rebalance_hour UTC, co rebalance_hours godzin):
-1. score[t] -> wagi (portfolio.target_weights) tylko dla kontraktów, które mają cenę wejścia;
+1. score[t] -> neutralizacja względem faktorów ryzyka (portfolio.neutralize, ekspozycje z risk; domyślnie
+   beta do BTC) -> wagi (portfolio.target_weights) tylko dla kontraktów, które mają cenę wejścia;
+   IC i spread liczone są ze score'u po neutralizacji - sito ocenia alfę, a nie ukryty zakład na rynek;
 2. wejście po open[t+1] (nigdy na świecy sygnału), wyjście po open[t+1+H] = wejście następnego rebalansu;
 3. koszty: (fee + slippage) * sum |w - w_poprzednie|; funding z rozliczeń w czasie trzymania
    (long płaci dodatni funding, short go dostaje): pnl_i = w_i * (r_i - funding_i).
@@ -18,10 +20,12 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from ..portfolio import WeightSettings, target_weights
+from ..portfolio import WeightSettings, neutralize, target_weights
+from ..risk import ExposureCache, RiskSettings
 
 # Zmiana mechaniki backtestu = nowa wersja; wyniki różnych wersji nie są porównywane.
-ENGINE_VERSION = 1
+# 2: neutralizacja faktorów ryzyka przed wagami (domyślnie beta do BTC).
+ENGINE_VERSION = 2
 HOUR_MS = 3_600_000
 FUNDING_PERIOD_MS = 8 * HOUR_MS
 DECAY_HORIZONS = (4, 24, 72, 168)
@@ -43,6 +47,7 @@ class BacktestSettings:
     rebalance_hour_utc: int = 0
     costs: CostModel = CostModel()
     weights: WeightSettings = WeightSettings()
+    risk: RiskSettings = RiskSettings()
 
 
 @dataclass
@@ -129,8 +134,12 @@ def _rank_ic(score: np.ndarray, ret: np.ndarray) -> float:
 
 
 def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = BacktestSettings(),
-                 market_column: Optional[int] = None) -> BacktestResult:
-    """score [T, N] (NaN poza uniwersum) na panelu inputs (times, fields open/close/funding, universe)."""
+                 market_column: Optional[int] = None, exposures: Optional[ExposureCache] = None) -> BacktestResult:
+    """score [T, N] (NaN poza uniwersum) na panelu inputs (times, fields open/close/funding, universe).
+    exposures - cache ekspozycji współdzielony przez wzory liczone na tym samym panelu (sito, monitor);
+    None = lokalny cache dla tego wywołania."""
+    if exposures is None:
+        exposures = ExposureCache(inputs, settings.risk)
     times = np.asarray(inputs.times)
     open_, close = inputs.fields["open"], inputs.fields["close"]
     funding = np.nan_to_num(inputs.fields["funding"])
@@ -149,6 +158,8 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
         entry_row, exit_row = t + 1, t + 1 + H
         entry = open_[entry_row]
         s = np.where(np.isnan(entry) | (entry <= 0), np.nan, score[t])
+        if exposures.enabled:
+            s = neutralize(s, exposures.at(t))
         weights = target_weights(s, settings.weights)
         ret = _exit_prices(open_, close, entry_row, exit_row) / entry - 1.0     # surowa (NaN) - do IC
         held = slice(entry_row, exit_row)

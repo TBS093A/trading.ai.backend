@@ -26,6 +26,8 @@ POST /quant/rebalance            (admin) rebalans teraz (202); normalnie codzien
 POST /quant/monitor              (admin) monitor teraz (202); normalnie codziennie 00:30 UTC.
 GET  /quant/monitor/report       realne IC vs backtest (DEV / VALIDATION / HOLDOUT) per aktywny wzór.
 GET  /quant/formulas/{id}/daily  dzienne IC, rank IC i wynik wzoru od wejścia na paper.
+GET  /quant/risk/factors         faktory ryzyka do neutralizacji (ustawienie konta `neutralize`) i domyślne
+                                 ustawienia research.
 
 F2 - research (sito, księga prób, baseline'y):
 POST /quant/research/runs        (admin) {"generator": "baseline"|"random", "n", "seed"} -> task_id
@@ -58,7 +60,7 @@ from pydantic import BaseModel, Field
 from .auth import AuthUser, require_admin, require_auth
 from .db.database_facade import DatabaseFacade
 from .db.postgresql.database_postgresql import DatabasePostgreSQL
-from .quant import execution, formula, registry, wiring
+from .quant import execution, formula, registry, risk, wiring
 
 logger = logging.getLogger(__name__)
 
@@ -278,7 +280,10 @@ async def create_formula_account(body: FormulaAccountIn, current_user: AuthUser 
     """Konto strategy='formula' - handluje portfelem aktywnych wzorów (rebalans 00:05 UTC). Na giełdzie
     kapitał startowy = saldo portfela, a klucz API giełdy nie może być używany przez inne aktywne konto
     (pozycja netto na symbolu jest wspólna)."""
-    settings = execution.FormulaAccountSettings.from_dict(body.settings)
+    try:
+        settings = execution.FormulaAccountSettings.from_dict(body.settings)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(status_code=422, detail=str(e))
     unknown = set(body.settings) - set(settings.as_dict())
     if unknown:
         raise HTTPException(status_code=422, detail=f"unknown settings: {sorted(unknown)}")
@@ -308,6 +313,15 @@ async def create_formula_account(body: FormulaAccountIn, current_user: AuthUser 
         raise
     await table.log_event(account["id"], "account_created", f"konto wzorów utworzone przez {_actor(current_user)}")
     return account
+
+
+@router.get("/risk/factors")
+async def risk_factors():
+    """Faktory, które można neutralizować (ustawienie konta `neutralize`), i co neutralizuje sito / monitor."""
+    from .quant.research.settings import ResearchSettings
+    return {"factors": [{"name": f.name, "doc": f.doc} for f in risk.FACTORS.values()],
+            "default": list(risk.RiskSettings.factors),
+            "research": list(ResearchSettings.from_env().neutralize)}
 
 
 @router.get("/accounts")

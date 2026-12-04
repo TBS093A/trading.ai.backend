@@ -62,8 +62,12 @@ VARIABLES: Dict[str, str] = {
     "returns": "close / delay(close, 1) - 1",
     "funding": "last settled funding rate (forward-filled)",
     "btc_returns": "BTC hourly return, the same value in every column (market context)",
+    "resid_returns": "hourly return minus beta * btc_returns, beta from the last 720 candles (shrunk toward 1); "
+                     "the asset-specific part of the move - use for residual momentum / reversal",
 }
-VARIABLE_LOOKBACK: Dict[str, int] = {"returns": 1, "btc_returns": 1}
+RESID_BETA_WINDOW = 720
+RESID_BETA_SHRINK = 1 / 3          # jak risk.RiskSettings.beta_shrink (Blume): beta_adj = 2/3 beta + 1/3
+VARIABLE_LOOKBACK: Dict[str, int] = {"returns": 1, "btc_returns": 1, "resid_returns": RESID_BETA_WINDOW}
 MARKET_SYMBOL = "BTCUSDT"
 
 
