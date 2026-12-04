@@ -4,18 +4,23 @@
 Potok (Pipeline) dla jednej chwili rebalansu:
 1. normalize  - score każdego wzoru: z-score przekrojowy, winsoryzacja +-3 (jak target_weights);
 2. combine    - suma ważona alpha_k; alpha_k ~ max(ICIR_k z paper, 0), na starcie (brak historii) po równo;
-3. weights    - target_weights: demean, skalowanie do gross, limit max_weight (shared kernel z backtestem);
-4. vol target - kowariancja z dziennych stóp zwrotu (lookback 30 dni, shrinkage Ledoit-Wolf) -> mnożnik
+3. neutralize - reszta z regresji na ekspozycje faktorów z `neutralize` (domyślnie beta do BTC);
+                bez faktorów = zwykły demean (neutralize.py, shared kernel z backtestem);
+4. weights    - target_weights: skalowanie do gross, limit max_weight (shared kernel z backtestem);
+5. vol target - kowariancja z dziennych stóp zwrotu (lookback 30 dni, shrinkage Ledoit-Wolf) -> mnożnik
                 target_vol / vol portfela, ucięty do [0, max_gross / gross];
-5. constrain  - limit obrotu: ruch od bieżących wag skrócony proporcjonalnie do max_turnover (nie dotyczy
+6. constrain  - limit obrotu: ruch od bieżących wag skrócony proporcjonalnie do max_turnover (nie dotyczy
                 pierwszego budowania portfela z zera).
 """
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..risk import RiskSettings, parse_factors
+from ..risk import daily_returns as _daily_returns
+from .neutralize import exposure, neutralize
 from .weights import MIN_ASSETS, WINSOR_K, WeightSettings, target_weights
 
 DAYS_PER_YEAR = 365
@@ -31,18 +36,30 @@ class PortfolioSettings:
     max_turnover: float = 0.5          # suma |dw| na rebalans
     min_trade_notional: float = 10.0   # USDT - mniejsze zlecenia są pomijane
     rebalance_hours: int = 24
+    neutralize: Tuple[str, ...] = ("market",)   # faktory z risk.FACTORS; () = tylko neutralność dolarowa
+
+    def __post_init__(self):
+        RiskSettings(factors=tuple(self.neutralize))          # walidacja nazw faktorów (ValueError)
 
     @property
     def weights(self) -> WeightSettings:
         return WeightSettings(gross_leverage=self.gross_leverage, max_weight=self.max_weight)
 
+    @property
+    def risk(self) -> RiskSettings:
+        return RiskSettings(factors=tuple(self.neutralize), lookback_days=self.vol_lookback_days)
+
     @classmethod
     def from_dict(cls, data: Optional[Dict]) -> "PortfolioSettings":
         known = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
+        if "neutralize" in known:
+            known["neutralize"] = parse_factors(known["neutralize"])
         return cls(**known)
 
     def as_dict(self) -> Dict:
-        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+        out = {k: getattr(self, k) for k in self.__dataclass_fields__}
+        out["neutralize"] = list(self.neutralize)
+        return out
 
 
 def normalize(score: np.ndarray) -> np.ndarray:
@@ -130,24 +147,27 @@ def limit_turnover(target: np.ndarray, current: np.ndarray, max_turnover: float)
 
 
 def daily_returns(close: np.ndarray, times: np.ndarray, end_row: int, days: int) -> np.ndarray:
-    """Dzienne stopy zwrotu [days, N] z close świec 1h co 24 wiersze, kończąc na end_row."""
-    rows = [end_row - 24 * k for k in range(days, -1, -1) if end_row - 24 * k >= 0]
-    if len(rows) < 2:
-        return np.zeros((0, close.shape[1]))
-    px = close[rows]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return px[1:] / px[:-1] - 1.0
+    """Dzienne stopy zwrotu [days, N] z close świec 1h co 24 wiersze, kończąc na end_row (risk.daily_returns)."""
+    return _daily_returns(close, end_row, days)
 
 
 def build_targets(scores: Sequence[np.ndarray], alphas: Sequence[float], returns: np.ndarray,
-                  current: np.ndarray, settings: PortfolioSettings) -> Dict:
-    """Pełny potok: score'y wzorów -> wagi docelowe po vol targetingu i limicie obrotu."""
+                  current: np.ndarray, settings: PortfolioSettings,
+                  exposures: Optional[np.ndarray] = None) -> Dict:
+    """Pełny potok: score'y wzorów -> (neutralizacja) -> wagi docelowe po vol targetingu i limicie obrotu.
+    exposures [N, K] z risk.factor_exposures dla settings.risk; None = bez neutralizacji faktorów."""
     combined = combine_scores(scores, alphas)
+    if len(combined) and exposures is not None:
+        combined = neutralize(combined, exposures)
     raw = target_weights(combined, settings.weights) if len(combined) else np.zeros(len(current))
     vt = vol_target(raw, returns, settings)
     # pierwsze budowanie portfela (brak pozycji) bez limitu obrotu - inaczej trwałoby kilka dni
     initial = not np.abs(current).sum() > 0
     final = vt["weights"] if initial else limit_turnover(vt["weights"], current, settings.max_turnover)
+    factor_exposure = {}
+    if exposures is not None and np.size(exposures):
+        factor_exposure = {name: float(v) for name, v in zip(settings.neutralize, exposure(final, exposures))}
     return {"weights": final, "raw": raw, "scale": vt["scale"], "vol_before": vt["vol_before"],
             "turnover": float(np.abs(final - current).sum()),
-            "turnover_wanted": float(np.abs(vt["weights"] - current).sum())}
+            "turnover_wanted": float(np.abs(vt["weights"] - current).sum()),
+            "factor_exposure": factor_exposure}

@@ -2,9 +2,10 @@
 
 import os
 from dataclasses import dataclass
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 from ..portfolio import WeightSettings
+from ..risk import RiskSettings, parse_factors
 from .backtest import BacktestSettings, CostModel
 from .protocol import Thresholds
 
@@ -20,13 +21,16 @@ class ResearchSettings:
     max_weight: float = 0.10
     max_candidates_per_run: int = 500
     thresholds: Thresholds = Thresholds()
+    # faktory neutralizowane w backteście sita i monitora; konta mają własne `neutralize` (te same domyślne)
+    neutralize: Tuple[str, ...] = RiskSettings.factors
 
     @property
     def backtest(self) -> BacktestSettings:
         return BacktestSettings(rebalance_hours=self.rebalance_hours,
                                 costs=CostModel(fee=self.fee, slippage=self.slippage),
                                 weights=WeightSettings(gross_leverage=self.gross_leverage,
-                                                       max_weight=self.max_weight))
+                                                       max_weight=self.max_weight),
+                                risk=RiskSettings(factors=tuple(self.neutralize)))
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "ResearchSettings":
@@ -44,4 +48,6 @@ class ResearchSettings:
             fee=num("QUANT_FEE", d.fee, float),
             slippage=num("QUANT_SLIPPAGE", d.slippage, float),
             max_candidates_per_run=num("QUANT_MAX_CANDIDATES_PER_RUN", d.max_candidates_per_run, int),
+            # "market,size" | "none" (tylko neutralność dolarowa) | puste = domyślne
+            neutralize=parse_factors(env.get("QUANT_NEUTRALIZE") or None),
         )

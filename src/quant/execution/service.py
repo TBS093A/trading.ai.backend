@@ -6,7 +6,8 @@ Dla każdego konta (Template Method - kroki stałe, miejsce wykonania wymienne p
    rozpoczęty (planned / executing) = wznawiany (client_order_id chroni przed podwójnym zleceniem);
 2. panel do ostatniej zamkniętej świecy: uniwersum w chwili `at` + kontrakty trzymane;
 3. funding za okres trzymania (rozliczenia co 8h od poprzedniego rebalansu) -> gotówka i pozycje;
-4. score'y aktywnych wzorów w ostatniej świecy -> portfolio.build_targets (alpha z ICIR paper);
+4. score'y aktywnych wzorów w ostatniej świecy -> portfolio.build_targets (alpha z ICIR paper,
+   neutralizacja faktorów z ustawienia konta `neutralize`, ekspozycje z risk.factor_exposures);
 5. guardy; 'halt' = rebalans 'skipped' / 'failed' + zdarzenie + alert w outboxie;
 6. plan_rebalance -> zlecenia (redukcje najpierw) -> venue -> rebalans done | partial | failed;
 7. wycena pozycji, gotówka, snapshot kapitału (trading_equity), kill switch po max drawdown.
@@ -19,6 +20,7 @@ import numpy as np
 
 from ..formula import compile_formula, evaluate
 from ..portfolio import build_targets, daily_returns, formula_alphas
+from ..risk import factor_exposures
 from .domain import FINAL_STATUSES, FormulaAccountSettings, Position
 from .guards import GuardContext, run_guards
 from .plan import plan_rebalance
@@ -100,9 +102,10 @@ class ExecutionService:
         icirs = await self.alphas.icirs([f.id for f in scored]) if (self.alphas and scored) else {}
         alphas = formula_alphas([icirs.get(f.id) for f in scored])
         returns = daily_returns(panel.fields["close"], panel.times, t, settings.portfolio.vol_lookback_days)
-        targets = build_targets(scores, alphas, returns, current, settings.portfolio) if scored else \
+        exposures = factor_exposures(panel, t, settings.portfolio.risk) if settings.portfolio.neutralize else None
+        targets = build_targets(scores, alphas, returns, current, settings.portfolio, exposures) if scored else \
             {"weights": np.zeros(len(panel.symbols)), "scale": 1.0, "vol_before": None, "turnover": 0.0,
-             "turnover_wanted": 0.0}
+             "turnover_wanted": 0.0, "factor_exposure": {}}
         # margin: suma |w| <= dźwignia * bufor (na giełdzie margin isolated per symbol; paper tak samo)
         margin_cap = settings.execution.leverage * settings.execution.margin_buffer
         gross = float(np.abs(targets["weights"]).sum())
@@ -114,7 +117,9 @@ class ExecutionService:
                           "icir": icirs.get(f.id)} for f, a in zip(scored, alphas)]
         meta = {"scale": targets["scale"], "vol_before": targets["vol_before"], "turnover": targets["turnover"],
                 "turnover_wanted": targets["turnover_wanted"], "equity": equity, "bar_time": int(panel.times[t]),
-                "margin_scaled": targets.get("margin_scaled")}
+                "margin_scaled": targets.get("margin_scaled"),
+                # ekspozycja wag na faktory (z-score ekspozycji); ~0 = neutralizacja zadziałała
+                "factor_exposure": targets.get("factor_exposure") or {}}
         await self.repo.save_target(account["id"], at, weights, formulas_info, meta)
 
         universe_now = panel.universe[t]

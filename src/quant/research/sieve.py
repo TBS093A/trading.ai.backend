@@ -13,6 +13,7 @@ import numpy as np
 
 from ..formula import CompiledFormula, FormulaError, compile_formula, evaluate
 from ..portfolio import MIN_ASSETS
+from ..risk import ExposureCache
 from .backtest import HOUR_MS, BacktestResult, BacktestSettings, market_column, run_backtest
 from .metrics import breakdown, core_metrics, with_deflated_sharpe
 from .protocol import Periods, Spec, Thresholds
@@ -40,6 +41,11 @@ class SieveContext:
     # księga prób: fingerprint -> sr_period DEV (N i wariancja Sharpe'ów do deflated Sharpe)
     ledger: Dict[str, Optional[float]] = field(default_factory=dict)
     data_start: int = 0                  # pierwsza chwila z uniwersum o min. MIN_ASSETS kontraktach
+    exposures: Optional[ExposureCache] = None           # ekspozycje faktorów - wspólne dla wszystkich kandydatów
+
+    def __post_init__(self):
+        if self.exposures is None:
+            self.exposures = ExposureCache(self.inputs, self.settings.risk)
 
 
 def first_universe_time(inputs, min_assets: int = MIN_ASSETS) -> int:
@@ -88,7 +94,7 @@ class BacktestStage(Stage):
     def run(self, c, ctx):
         try:
             score = evaluate(c.compiled.node, ctx.inputs)
-            result = run_backtest(score, ctx.inputs, ctx.settings, market_column(ctx.inputs.symbols))
+            result = run_backtest(score, ctx.inputs, ctx.settings, market_column(ctx.inputs.symbols), ctx.exposures)
         except Exception as e:                       # błąd ewaluacji nie może przerwać przebiegu
             return f"evaluation error: {e}"
         c.result = result

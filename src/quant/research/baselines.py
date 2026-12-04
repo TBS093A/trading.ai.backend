@@ -27,6 +27,9 @@ HAND_WRITTEN: Tuple[Tuple[str, str], ...] = (
     ("distance from 7d EMA", "rank(close / ema(close, 168) - 1)"),
     ("relative strength vs BTC 7d", "rank(ts_sum(returns - btc_returns, 168))"),
     ("negative skew premium 30d", "-rank(ts_skew(returns, 720))"),
+    # residual momentum (Blitz, Huij & Martens 2011): momentum z ruchu własnego aktywa, bez bety do BTC
+    ("residual momentum 30d", "rank(ts_sum(resid_returns, 720) / ts_std(resid_returns, 720))"),
+    ("residual reversal 24h", "-rank(ts_sum(resid_returns, 24))"),
 )
 
 

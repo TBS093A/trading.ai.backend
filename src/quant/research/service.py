@@ -170,7 +170,7 @@ class ResearchService:
             try:
                 compiled = compile_formula(text)
                 score = evaluate(compiled.node, panel)
-                result = run_backtest(score, panel, ctx.settings, market_column(panel.symbols))
+                result = run_backtest(score, panel, ctx.settings, market_column(panel.symbols), ctx.exposures)
             except Exception as e:
                 out[text] = {"error": str(e)}
                 continue

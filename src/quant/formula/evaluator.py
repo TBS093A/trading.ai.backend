@@ -15,8 +15,8 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from .nodes import Const, Node, Var
-from .operators import OPERATORS, EvalContext, op_delay
-from .spec import MARKET_SYMBOL, ArgType, FormulaError
+from .operators import OPERATORS, EvalContext, _rolling_var, op_delay, op_ts_cov
+from .spec import MARKET_SYMBOL, RESID_BETA_SHRINK, RESID_BETA_WINDOW, ArgType, FormulaError
 from .passes import subtree_key
 
 
@@ -39,6 +39,15 @@ def _variable(name: str, inputs: Any, cache: Dict[str, np.ndarray]) -> np.ndarra
             value = np.broadcast_to(column, returns.shape).copy()
         else:
             value = np.full(returns.shape, np.nan)
+    elif name == "resid_returns":
+        # r - beta * r_btc, beta = cov / var z ostatnich RESID_BETA_WINDOW świec (tylko wstecz), ściągnięta do 1
+        returns = _variable("returns", inputs, cache)
+        market = _variable("btc_returns", inputs, cache)
+        var = _rolling_var(market, RESID_BETA_WINDOW)[1]
+        cov = op_ts_cov(None, returns, market, RESID_BETA_WINDOW)
+        beta = np.where(var > 0, cov / np.where(var > 0, var, 1.0), np.nan)
+        beta = (1 - RESID_BETA_SHRINK) * beta + RESID_BETA_SHRINK
+        value = returns - beta * market
     elif name in fields:
         value = np.asarray(fields[name], dtype=float)
     else:
