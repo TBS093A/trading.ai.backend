@@ -113,7 +113,11 @@ class SetupTrackingService:
             first = min(first, next((i for i, k in enumerate(klines) if k['open_time'] >= cover_from), first))
         klines = klines[first:]
         if len(klines) < 100:
-            return {'klines': len(klines), 'setups': 0, 'saved': 0}
+            # Za mało świec (np. Yahoo bez historii intraday) - nic nie liczymy; flagi dla monitoringu.
+            logger.warning(f"Setupy {resolved.symbol} [{interval}] ({source}): tylko {len(klines)} świec "
+                           f"z {resolved.exchange} - pomijam")
+            return {'klines': len(klines), 'setups': 0, 'saved': 0,
+                    'no_klines': not klines, 'insufficient_klines': True}
 
         final_keys = await table.get_final_keys(asset_id, interval, version, int(klines[0]['open_time']))
 
