@@ -1,0 +1,853 @@
+# Quant formula engine: LLM proponuje wzór, skrypty handlują
+
+Status: **projekt do dyskusji** (2026-12-04). Nic z tego nie jest jeszcze zaimplementowane.
+
+Nowa, niezależna od harmoników ścieżka inwestycyjna. Raz dziennie LLM proponuje wzory matematyczne
+(„alfy”). Deterministyczny pipeline je parsuje, backtestuje i odsiewa. Te, które przeżyją, wyznaczają
+docelowe pozycje portfela, a skrypty wykonawcze realizują je na paper / Binance Futures testnet.
+**LLM nigdy nie składa zleceń i nigdy nie dostarcza kodu do wykonania, tylko tekst w ograniczonym DSL-u.**
+
+---
+
+## Spis treści
+
+1. [Zasady](#1-zasady)
+2. [Decyzje wstępne (domyślne)](#2-decyzje-wstępne-domyślne)
+3. [Architektura: moduły i ich granice](#3-architektura-moduły-i-ich-granice)
+4. [DSL wzorów](#4-dsl-wzorów)
+5. [Dane rynkowe](#5-dane-rynkowe)
+6. [Backtest i metryki](#6-backtest-i-metryki)
+7. [Protokół oceny: jak nie oszukać samego siebie](#7-protokół-oceny-jak-nie-oszukać-samego-siebie)
+8. [Generator (LLM)](#8-generator-llm)
+9. [Rejestr i cykl życia wzoru](#9-rejestr-i-cykl-życia-wzoru)
+10. [Portfel i ryzyko](#10-portfel-i-ryzyko)
+11. [Wykonanie: paper i Binance Futures](#11-wykonanie-paper-i-binance-futures)
+12. [Monitoring i emerytura](#12-monitoring-i-emerytura)
+13. [Harmonogram](#13-harmonogram)
+14. [Baza danych](#14-baza-danych)
+15. [REST API](#15-rest-api)
+16. [Podział na mikroserwisy](#16-podział-na-mikroserwisy)
+17. [Testy](#17-testy)
+18. [Plan wdrożenia (fazy)](#18-plan-wdrożenia-fazy)
+19. [Otwarte decyzje](#19-otwarte-decyzje)
+20. [Wzorce projektowe](#20-wzorce-projektowe)
+
+---
+
+## 1. Zasady
+
+1. **Rozdział myślenia od wykonania.** LLM działa w trybie offline (raz na dobę) i produkuje tylko kandydatów.
+   Wszystko, co dotyka pieniędzy, jest deterministyczne, testowalne i odtwarzalne.
+2. **Wzór to dane, nie kod.** Wynik LLM-a przechodzi przez własny parser DSL-a z białą listą operatorów.
+   Żadnego `eval`, `exec` ani generowanego Pythona.
+3. **Przyczynowość jak w setupach.** Ta sama dyscyplina co `harmonic_setups` i confluences: sygnał na
+   świecy *t* używa wyłącznie świec zamkniętych do *t*, transakcja dzieje się najwcześniej na otwarciu *t+1*.
+   Gwarantuje to konstrukcja DSL-a, a nie dobra wola autora wzoru (sekcja 4).
+4. **Wartość jest w sicie, nie w LLM-ie.** Każdy kandydat jest liczony w księdze prób (`quant_trials`),
+   także odrzucony. Bez tego nie da się skorygować wyników o liczbę testów (sekcja 7).
+5. **Zmiany są rzadkie.** LLM proponuje codziennie, ale podmiana wzoru w portfelu wymaga przewagi
+   z marginesem i okresu na paper. Codzienne przewracanie pozycji zjada zysk na kosztach.
+6. **Moduły = przyszłe serwisy.** Każdy moduł ma własne tabele (prefiks), komunikuje się przez jawne
+   interfejsy i zdarzenia. Podział na mikroserwisy to przeniesienie granic, nie przepisywanie (sekcja 16).
+7. **Zero zależności od harmoników.** Żadne dane z wzorców XABCD, setupów, confluences ani modelu
+   strength nie są wejściem do wzorów, generatora ani portfela. Jedyne wejścia to surowe dane rynkowe
+   (OHLCV, wolumen, funding). Z istniejącego kodu reużywana jest tylko infrastruktura: adapter giełdy,
+   symulacja wypełnień, ustawienia ryzyka, tabele kont i scheduler.
+8. **Człowiek zatwierdza przejście na pieniądze.** Promocja `paper → live` jest ręczna (endpoint admina),
+   tak jak merge w agent factory.
+
+---
+
+## 2. Decyzje wstępne (domyślne)
+
+Wartości startowe. Każdą można zmienić; te z gwiazdką warto potwierdzić przed fazą F1.
+
+| Decyzja | Domyślnie | Dlaczego |
+|---------|-----------|----------|
+| Rynek* | Binance USDT-M perpetual futures | adapter i testnet już są; łatwy short; funding jako dodatkowe dane |
+| Uniwersum* | top 30 perpów wg 30-dniowego wolumenu, bez stablecoinów, przeliczane co miesiąc | podejście przekrojowe potrzebuje ≥ 15–20 aktywów naraz |
+| Interwał danych | 1h | wystarczy do sygnałów dziennych i kilkugodzinnych, mało danych |
+| Rebalans* | co 24h o 00:00 UTC (opcja: co 4h) | mniej obrotu = mniej kosztów; zgodne z dziennym cyklem LLM |
+| Horyzont prognozy | stopa zwrotu z następnych 24h | spójne z rebalansem |
+| Typ portfela | long/short, neutralny rynkowo (suma wag ≈ 0) | sygnał przekrojowy, mniejsza zależność od kierunku BTC |
+| Liczba aktywnych wzorów | do 5 równocześnie (sloty), łączonych w jeden sygnał | dywersyfikacja reżimów |
+| Kapitał | paper + testnet; live dopiero po fazie F5 | jak obecne konta trading |
+
+**Przekrojowo zamiast „kiedy wejść”.** Obecny silnik trading odpowiada na pytanie „czy wejść w ten setup”.
+Wzory odpowiadają na inne: „które aktywa są dziś relatywnie lepsze od pozostałych”. Wynik wzoru to
+ranking aktywów, a nie pojedynczy sygnał, dlatego wykonanie to **rebalans do wag docelowych**, a nie
+zlecenia z SL/TP (sekcja 11).
+
+---
+
+## 3. Architektura: moduły i ich granice
+
+Nowy pakiet `src/quant/`, obok `src/trading/` i `src/analysis_services/`. Każdy podpakiet to jeden
+bounded context z własnymi tabelami.
+
+```
+                      ┌───────────────────────────── src/quant ─────────────────────────────┐
+                      │                                                                      │
+ Binance fapi ──────▶ │  market_data  ──bars/funding──▶  research  ◀──formula AST──  formula │
+ (klines, funding)    │   (bar store,                    (backtest,                 (DSL:    │
+                      │    universe)                      metryki,                   parser, │
+                      │       │                           ocena)                     eval)   │
+                      │       │                              ▲  │ wyniki               ▲     │
+                      │       │                   kandydaci  │  ▼                      │     │
+ LLM provider ◀─────▶ │       │                generator ──▶ registry ──aktywne wzory──┘     │
+ (Claude/OpenAI)      │       │                 (prompt,     (cykl życia,                    │
+                      │       │                  dedupe)      księga prób)                   │
+                      │       │                                 │                            │
+                      │       └──────────bars──────────▶  portfolio  ◀──aktywne wzory        │
+                      │                                  (sygnał → wagi docelowe, ryzyko)    │
+                      │                                         │ target weights             │
+                      │                                         ▼                            │
+                      │                                    execution ──▶ src/trading         │
+                      │                                    (rebalans)    (paper_exchange,    │
+                      │                                         │         binance_futures,   │
+                      │                                         ▼         trading_* tables)  │
+                      │                                     monitor (live IC, drift, kill)   │
+                      └──────────────────────────────────────────────────────────────────────┘
+```
+
+| Moduł | Odpowiedzialność | I/O | Własne tabele |
+|-------|------------------|-----|---------------|
+| `quant/formula` | gramatyka DSL, parser → AST, walidacja, kanoniczna postać + hash, ewaluator na panelu `T×N` | **czysty**: zero DB i sieci | brak |
+| `quant/market_data` | pobieranie i przechowywanie świec 1h i fundingu, uniwersum w czasie (bez survivorship bias) | Binance fapi, DB | `quant_bars`, `quant_funding`, `quant_universe` |
+| `quant/research` | backtest przekrojowy, metryki, protokół oceny, deflated Sharpe | DB (odczyt barów), czysta matematyka | `quant_trials`, `quant_backtests` |
+| `quant/generator` | budowa kontekstu, wywołanie LLM-a, structured output, deduplikacja | LLM API, DB | `quant_generation_runs` |
+| `quant/registry` | cykl życia wzoru, sloty, reguły promocji | DB | `quant_formulas`, `quant_formula_events` |
+| `quant/portfolio` | łączenie sygnałów aktywnych wzorów → wagi docelowe z limitami ryzyka | czysta matematyka + DB | `quant_targets` |
+| `quant/execution` | różnica wag docelowych i bieżących → zlecenia; paper i live | `src/trading` | `quant_rebalances` (+ istniejące `trading_*`) |
+| `quant/monitor` | IC na żywo, dryf, kill rules, alerty | DB | `quant_formula_daily` |
+
+### Zasady zależności
+
+- `formula` nie importuje niczego z projektu. To przyszła wspólna biblioteka (pakiet pip) dla wielu serwisów.
+- `research`, `portfolio` i `monitor` używają `formula` do ewaluacji. Wzór zawsze liczy się tym samym kodem
+  w backteście i na żywo, więc nie ma rozjazdu „backtest liczy inaczej niż produkcja”.
+- Moduły nie czytają nawzajem swoich tabel. Komunikują się przez:
+  - **interfejsy Pythona** (np. `market_data.BarStore.panel(...)`, `registry.active_formulas()`), które
+    później zamienią się w klienty REST / gRPC;
+  - **zdarzenia** w `quant_formula_events` (np. `formula.promoted`, `formula.retired`), które później
+    trafią na kolejkę (RabbitMQ już jest).
+- `execution` jest jedynym modułem, który woła `src/trading`. Silnik setupów i harmoniki zostają nietknięte.
+- Wewnętrzna budowa modułów i wzorce projektowe: [sekcja 20](#20-wzorce-projektowe).
+
+### Integracja z tym, co jest
+
+| Istniejący element | Jak go używamy |
+|--------------------|----------------|
+| `KlinesSource` / `harmonic_scan.fetch_klines_range` | tylko jako wzorzec stronicowania; `market_data` ma własnego klienta fapi (futures, nie spot) i własną tabelę świec |
+| `src/trading/binance_futures.py` | `BinanceFuturesExchange.place/position/rules` do rebalansu na testnecie |
+| `src/trading/paper_exchange.py` | `fee`, `pnl`, reguły poślizgu dla rebalansu paper |
+| `src/trading/risk.py` | `RiskSettings` rozszerzone o pola portfelowe (sekcja 10), ta sama walidacja i opisy pól |
+| tabele `trading_accounts/orders/positions/events`, equity snapshots | konto z `strategy = 'formula'`; ten sam dziennik zdarzeń i kill switch |
+| `main_controller_sync.py` + `cron_system_sync_job` | nowe procesy `_run_quant_*` sterowane z panelu cron |
+| Celery | nowa kolejka `quant_queue` (backtesty są CPU-heavy, nie mogą blokować `analysis_queue`) |
+| `src/db/postgresql/migrations.py` | nowe tabele jako kolejne `Migration(n, ...)` |
+| `src/db/janitor.py` | `CleanupRule` dla starych prób i barów spoza retencji |
+| `src/api/llms/` | nowy klient obok `openai.py`, za wspólnym interfejsem (sekcja 8) |
+| `controller_rest_domain_*.py` | nowy `controller_rest_domain_quant.py`, `PREFIX = "/quant"` |
+
+---
+
+## 4. DSL wzorów
+
+### Model danych
+
+Ewaluator działa na **panelu**: macierzach `T × N` (czas × aktywa), wyrównanych do siatki 1h, z `NaN`
+tam, gdzie aktywa nie było w uniwersum. Wynik wzoru to macierz `T × N` score'ów. Liczy się tylko wiersz
+z chwili rebalansu.
+
+### Zmienne wejściowe (liście)
+
+| Nazwa | Znaczenie |
+|-------|-----------|
+| `open`, `high`, `low`, `close` | ceny świecy |
+| `volume`, `quote_volume` | wolumen w bazie / w USDT |
+| `trades` | liczba transakcji |
+| `taker_buy_ratio` | udział wolumenu kupującego agresora |
+| `returns` | `close / delay(close, 1) - 1` (pochodna, dla wygody) |
+| `funding` | ostatnia stawka fundingu, przeniesiona forward-fill |
+| `btc_returns` | stopa zwrotu BTC rozgłoszona na wszystkie kolumny (kontekst rynku) |
+
+### Operatory
+
+| Grupa | Operatory |
+|-------|-----------|
+| arytmetyka | `+ - * /` (dzielenie chronione: `/0 → NaN`), `abs`, `sign`, `log` (chroniony), `sqrt`, `pow(x, k)` z `k ∈ {2, 3, 0.5}`, `min(x, y)`, `max(x, y)`, `clip(x, lo, hi)` |
+| szeregi czasowe (po osi T, tylko wstecz) | `delay(x, d)`, `delta(x, d)`, `ts_mean`, `ts_std`, `ts_sum`, `ts_min`, `ts_max`, `ts_rank`, `ts_zscore`, `ts_argmax`, `ts_argmin`, `ts_corr(x, y, d)`, `ts_cov(x, y, d)`, `ts_skew`, `ts_decay_linear(x, d)`, `ema(x, d)` |
+| przekrojowe (po osi N, w jednej chwili) | `rank(x)` (0..1), `zscore(x)`, `demean(x)`, `scale(x)` (suma abs = 1), `winsorize(x, k)` |
+| warunkowe | `where(cond, a, b)`, porównania `> < >= <=` (dają 0/1) |
+
+### Ograniczenia (egzekwowane przez walidator)
+
+- **Okna `d` tylko z zestawu**: `{1, 2, 3, 6, 12, 24, 48, 72, 168, 336, 720}` (godziny). Mniej swobody
+  oznacza mniej dopasowania do szumu, a do tego okna są czytelne (doba, tydzień, miesiąc).
+- **Brak operatorów patrzących w przód.** Nie istnieje nic, co sięga po `t+k`. `delay` przyjmuje tylko `d ≥ 1`.
+  Look-ahead jest więc niemożliwy *składniowo*, a test z sekcji 17 sprawdza to empirycznie.
+- **Złożoność**: maks. 30 węzłów AST, głębokość ≤ 7, maks. 3 stałe liczbowe (spoza okien).
+  Proste wzory słabiej przeuczają się do szumu.
+- **Typy**: walidator rozróżnia serie `T×N` od skalarów; `rank(5)` lub `ts_mean(x, close)` to błąd.
+- **Rozgrzewka**: wzór deklaruje (wyliczoną z AST) długość historii potrzebną do pierwszej wartości.
+  Backtest nie liczy wyników przed jej końcem.
+
+### Implementacja
+
+- Parser: własny tokenizer + parser Pratta (~200 linii). **Nie** `ast.parse` z Pythona: gramatyka
+  Pythona jest za szeroka, a biała lista na jego AST łatwo przepuszcza za dużo.
+- AST jako niemutowalne dataclassy. **Kanoniczna postać**: posortowane argumenty operacji przemiennych,
+  znormalizowane stałe. `sha256` postaci kanonicznej daje `formula_hash`, który służy do deduplikacji.
+  Dzięki temu `rank(a) + rank(b)` i `rank(b) + rank(a)` to ten sam wzór.
+- Ewaluator: numpy, wektorowo po całym panelu; operacje `ts_*` przez `numpy.lib.stride_tricks`
+  lub kumulatywne sumy. Wynik ma być deterministyczny bit w bit (stała kolejność, `float64`).
+- Cache poddrzew: wiele kandydatów dzieli fragmenty (`ts_std(returns, 24)`), więc memoizacja po hashu
+  poddrzewa w ramach jednego przebiegu backtestów.
+
+Przykład poprawnego wzoru:
+
+```
+rank(ts_mean(returns, 24) / ts_std(returns, 168)) - rank(funding)
+```
+
+„Krótkoterminowe momentum skorygowane o zmienność, minus aktywa z drogim fundingiem (przegrzane longi).”
+
+---
+
+## 5. Dane rynkowe
+
+### Źródło
+
+- Świece: Binance USDT-M `GET /fapi/v1/klines` (1h, do 1500 na stronę). Futures, nie spot: ceny muszą
+  zgadzać się z rynkiem, na którym handlujemy.
+- Funding: `GET /fapi/v1/fundingRate` (co 8h).
+- Uniwersum: `GET /fapi/v1/ticker/24hr` + `exchangeInfo` (status `TRADING`, `contractType = PERPETUAL`).
+  Ranking wolumenu z własnych barów (30 dni wstecz), a nie z bieżącego tickera, żeby historyczne uniwersum
+  dało się odtworzyć.
+
+### Przechowywanie
+
+W przeciwieństwie do harmoników (świece na żądanie + cache) tu **świece trzymamy w DB**, bo backtest setek
+wzorów dziennie po API się nie da. Skala: 30–60 symboli × 24 × 365 × 3 lata ≈ 1,6 mln wierszy. To mało jak
+na Postgresa, ale warto dać `PRIMARY KEY (symbol, open_time)` i partycjonowanie po roku, gdy przybędzie danych.
+
+### Uniwersum bez survivorship bias
+
+`quant_universe(symbol, valid_from, valid_to)` przelicza się raz w miesiącu z barów. Backtest dla chwili
+*t* bierze tylko symbole ważne w *t*. Nigdy nie bierzemy „dzisiejszego top 30” dla całej historii, bo
+dzisiejszy top 30 to z definicji te monety, które przetrwały i urosły.
+
+### Jakość
+
+- Luki w świecach (przerwy w notowaniach, nowe listingi) dają `NaN`, nie interpolację.
+- Delisting: ostatnia cena zamyka pozycję w backteście (z kosztem), a symbol wypada z uniwersum.
+- Pobieranie inkrementalne co godzinę; pełny backfill raz, przez admina (jak backfill setupów).
+
+---
+
+## 6. Backtest i metryki
+
+### Mechanika (wektorowa, przekrojowa)
+
+Dla każdej chwili rebalansu *t* (domyślnie 00:00 UTC):
+
+1. `score[t] = eval(formula)[t]`, maskowany uniwersum w *t*;
+2. `w[t] = portfolio.weights(score[t])`: ta sama funkcja co na żywo (sekcja 10);
+3. stopa zwrotu portfela od otwarcia *t+1* do otwarcia następnego rebalansu (wejście **po** sygnale, nigdy
+   na tej samej świecy);
+4. koszty: `fee_pct × |Δw|` (taker, domyślnie 0,05%) + `slippage_pct × |Δw|` + funding naliczany od pozycji
+   co 8h (long płaci dodatni funding, short go dostaje).
+
+Brak SL/TP na poziomie pojedynczego aktywa. Ryzyko kontrolują wagi, limity i stop na poziomie portfela.
+
+### Metryki (na wzór)
+
+| Metryka | Co mówi |
+|---------|---------|
+| `ic_mean`, `rank_ic_mean` | średnia korelacja (Pearson / Spearman) score'u z przyszłą 24h stopą zwrotu, przekrojowo, po dniach |
+| `icir` | `ic_mean / std(ic)`; stabilność sygnału |
+| `ic_t_stat` | istotność IC (z korektą Newey-West na autokorelację) |
+| `sharpe_net` | roczny Sharpe portfela po kosztach |
+| `max_drawdown`, `calmar` | ból po drodze |
+| `turnover` | średnie `Σ|Δw|` na rebalans; koszt w praktyce |
+| `ic_decay` | IC dla horyzontów 4h, 24h, 72h, 168h; jak szybko sygnał wygasa |
+| `long_short_spread` | wynik górnego minus dolnego kwintyla; czy działa monotonicznie |
+| `coverage` | odsetek (chwila × aktywo) z wartością ≠ NaN |
+| `max_corr_active` | maks. korelacja score'u z aktywnymi wzorami; czy wnosi coś nowego |
+| `deflated_sharpe` | Sharpe skorygowany o liczbę prób (sekcja 7) |
+
+Raport per wzór zapisuje też roczne cięcia (2023, 2024, …) i wyniki osobno dla reżimów (BTC w trendzie
+wzrostowym / spadkowym / bocznym, liczone deterministycznie z EMA). Wzór, który zarabia tylko w jednym
+reżimie, jest oznaczany.
+
+### Wydajność
+
+Jeden backtest = ewaluacja panelu ~26k × 30 + wagi + koszty. W numpy to ułamek sekundy. 50 kandydatów
+dziennie to mniej niż minuta na jednym workerze. Fan-out na Celery (`run_quant_backtest` per kandydat)
+przyda się dopiero przy setkach.
+
+---
+
+## 7. Protokół oceny: jak nie oszukać samego siebie
+
+To najważniejsza sekcja: tu ten typ systemów zwykle się wykłada.
+
+### Podział czasu
+
+```
+ ──────────────────────────────────────────────────────────────────────────────▶ czas
+ │◀────────── DEV (selekcja) ──────────▶│◀── VALIDATION ──▶│◀── HOLDOUT ──▶│ dziś
+                                         T-180d             T-60d
+```
+
+- **DEV**: wszystko do *T−180 dni*. Na tym LLM dostaje informację zwrotną (metryki), na tym się iteruje.
+- **VALIDATION**: *T−180d … T−60d*. Kandydat musi przejść progi także tutaj. LLM widzi tylko „przeszedł /
+  nie przeszedł”, **nigdy liczb**, żeby nie dopasowywał się do tego okresu.
+- **HOLDOUT**: ostatnie 60 dni. Sprawdzane tylko przy promocji do `paper`, raz na wzór. Wynik trafia do
+  rejestru, ale nie do promptu.
+- Okna przesuwają się z czasem (walk-forward). Holdout zawsze jest „świeży”.
+
+### Wiedza LLM-a o przeszłości
+
+Model zna historię rynku sprzed swojej daty odcięcia wiedzy (np. „SOL urósł w 2023”). Wzory mogą się do
+niej nieświadomie dopasowywać. Dlatego:
+
+- Konfiguracja trzyma `LLM_KNOWLEDGE_CUTOFF` per model. **Tylko wyniki po tej dacie** liczą się do decyzji
+  o promocji. Okres sprzed niej to tylko sanity check.
+- Ostatecznym testem jest **paper trading na żywo** (min. 30 dni), którego żaden model nie mógł widzieć.
+- Prompt nie zawiera nazw symboli ani dat. Wzory działają na anonimowym panelu.
+
+### Korekta za wielokrotne testowanie
+
+- Każdy oceniony kandydat ląduje w `quant_trials`, także odrzucony na parserze. Liczba prób `N` rośnie
+  monotonicznie i nigdy się nie zeruje.
+- `deflated_sharpe` (Bailey & López de Prado) używa `N`, wariancji Sharpe'ów prób, skośności i kurtozy.
+  Promocja wymaga `DSR > 0,95` (prawdopodobieństwo, że prawdziwy Sharpe > 0).
+- Dodatkowo t-stat IC > 3 (zamiast klasycznego 2) jako prosty, konserwatywny próg.
+
+### Progi akceptacji (domyślne, do kalibracji)
+
+| Etap | Warunki |
+|------|---------|
+| `candidate → backtested` | parsuje się, `coverage > 0,8`, `turnover < 0,6`, nie duplikat (`formula_hash`) |
+| `backtested → validated` | DEV: `rank_ic_mean > 0,02`, `icir > 0,3`, `sharpe_net > 1,0`; VALIDATION: `sharpe_net > 0,5` i ten sam znak IC; `max_corr_active < 0,7` |
+| `validated → paper` | HOLDOUT: `sharpe_net > 0`; `deflated_sharpe > 0,95`; wolny slot **albo** lepszy od najsłabszego aktywnego o ≥ 0,3 Sharpe'a |
+| `paper → live` | ≥ 30 dni paper; realny IC na żywo > 0 i w 1σ od backtestu; **ręczna akceptacja admina** |
+
+### Baseline'y (bez nich nie wiadomo, czy LLM coś daje)
+
+- **Wzory ręczne**: 10–20 klasycznych (momentum 7d/30d, reversal 24h, low-vol, funding carry, volume shock).
+- **Generator losowy / genetyczny**: losowe drzewa z tej samej gramatyki o tej samej złożoności, w tej
+  samej liczbie prób dziennie, przez to samo sito.
+- **Pytanie kontrolne**: czy wzory LLM-a przechodzą sito częściej niż losowe i czy lepiej działają na
+  paper? Jeśli nie, LLM jest drogim generatorem losowym i warto to wiedzieć wcześnie.
+
+---
+
+## 8. Generator (LLM)
+
+### Interfejs (niezależny od dostawcy)
+
+```python
+class FormulaGenerator(Protocol):
+    async def propose(self, context: GenerationContext, n: int) -> List[Proposal]: ...
+
+@dataclass
+class Proposal:
+    formula: str          # tekst DSL
+    hypothesis: str       # 1-3 zdania: dlaczego miałoby działać
+    family: str           # momentum | reversal | volatility | volume | funding | mixed
+    parent_hash: str|None # gdy to mutacja istniejącego wzoru
+```
+
+Implementacje: `LLMFormulaGenerator` (dostawca z konfiguracji: Anthropic albo istniejący OpenAI w
+`src/api/llms/`), `RandomFormulaGenerator` (baseline), `ManualFormulaGenerator` (wzory z API).
+Wszystkie trzy przechodzą przez **to samo** sito.
+
+### Kontekst w prompcie
+
+Liczony deterministycznie, mały (kilka tysięcy tokenów):
+
+- specyfikacja DSL-a: operatory, okna, ograniczenia; wygenerowana z kodu walidatora, więc zawsze aktualna;
+- aktywne wzory z metrykami DEV i z paper;
+- ostatnie ~30 prób z wynikami DEV i powodem odrzucenia (także błędy parsera, żeby model się uczył składni);
+- skrót reżimu rynku: zmienność, korelacja przekrojowa, trend BTC, średni funding (liczby, bez nazw);
+- zadanie: np. „4 mutacje najlepszych + 4 nowe pomysły z rodzin, których brakuje w portfelu”.
+
+**Czego nie ma w prompcie**: nazw symboli, dat, liczb z VALIDATION/HOLDOUT, newsów (na start; newsy to
+osobny, późniejszy eksperyment z wyraźną ochroną przed prompt injection).
+
+### Wyjście
+
+Structured output (JSON Schema / tool call) z listą `Proposal`. Każda propozycja przechodzi przez parser;
+błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
+
+### Koszt i limity
+
+- `QUANT_LLM_DAILY_BUDGET_USD` (twardy limit), tokeny i koszt zapisywane w `quant_generation_runs`.
+- Jedno wywołanie dziennie, 8–20 propozycji. Retry tylko przy błędzie sieci, nigdy „aż wyjdzie dobry wzór”.
+- Model w konfiguracji (`QUANT_LLM_PROVIDER`, `QUANT_LLM_MODEL`) razem z `LLM_KNOWLEDGE_CUTOFF`.
+  Zmiana modelu = nowa seria w rejestrze (jak `params version` w setupach).
+
+---
+
+## 9. Rejestr i cykl życia wzoru
+
+```
+           parse ok           progi DEV+VAL          HOLDOUT, DSR, slot         30 dni + admin
+ proposed ─────────▶ backtested ─────────▶ validated ──────────────▶ paper ──────────────▶ live
+    │                    │                     │                       │                     │
+    ▼                    ▼                     ▼                       ▼                     ▼
+ rejected_parse      rejected              expired (nie         retired (monitor,      retired
+ duplicate                                 dostał slotu         gorszy od nowego,      (monitor / admin)
+                                           w 14 dni)            admin)
+```
+
+- **Sloty**: maks. 5 wzorów `paper` i 5 `live`. Nowy wzór wchodzi na wolny slot albo wypiera najsłabszego,
+  jeśli jest lepszy o margines (histereza). Maks. **jedna podmiana na tydzień** na portfel, co ogranicza churn.
+- Każda zmiana stanu to wiersz w `quant_formula_events` (kto / co / dlaczego / metryki w chwili decyzji),
+  tak jak `trading_events`. `GET /quant/formulas/{id}/trace` pokazuje pełną historię.
+- Wzór jest niemutowalny. „Poprawka” LLM-a to nowy wzór z `parent_hash`, więc da się odtworzyć genealogię.
+
+---
+
+## 10. Portfel i ryzyko
+
+### Od score'ów do wag
+
+Dla każdego aktywnego wzoru *k* w chwili *t*:
+
+1. `s_k = winsorize(zscore(score_k[t]), 3)`: porównywalna skala między wzorami;
+2. łączenie: `s = Σ α_k · s_k`, gdzie `α_k` ∝ `max(icir_k, 0)` z paper (na start: równe wagi);
+3. neutralizacja: `s = demean(s)` (neutralność rynkowa); opcjonalnie neutralizacja bety do BTC;
+4. wagi surowe: `w = s / Σ|s|` × `gross_leverage`;
+5. vol targeting: skalowanie do `target_vol_annual` z 30-dniowej kowariancji (shrinkage Ledoit-Wolf);
+6. limity: `|w_i| ≤ max_weight`, `Σ|Δw| ≤ max_turnover`, minimalna zmiana pozycji
+   (`min_trade_notional`, żeby nie mielić drobnicą).
+
+Ta sama funkcja `portfolio.weights(...)` liczy wagi w backteście i na żywo.
+
+### Ustawienia ryzyka
+
+`RiskSettings` dostaje nowe pola portfelowe (z opisem, zakresem i wartością domyślną, jak obecne
+`RISK_FIELDS`), aktywne tylko dla kont `strategy = 'formula'`:
+
+| Pole | Domyślnie | Opis |
+|------|-----------|------|
+| `gross_leverage` | 1,0 | suma |wag|; 1,0 = 50% long + 50% short |
+| `max_weight` | 0,10 | maks. udział jednego aktywa |
+| `target_vol_annual` | 0,20 | docelowa roczna zmienność portfela |
+| `max_turnover` | 0,5 | maks. Σ|Δw| na rebalans |
+| `min_trade_notional` | 10 USDT | poniżej - brak zlecenia |
+| `rebalance_hours` | 24 | co ile godzin rebalans |
+
+Istniejące pola, które działają bez zmian: `daily_loss_limit_pct`, `max_drawdown_stop_pct`, `fee_pct`,
+`slippage_pct`, `leverage` (dźwignia giełdowa na symbol), kill switch.
+
+`POST /trading/risk/preview` dostaje wariant dla kont portfelowych: replay wag z backtestu aktywnych wzorów.
+
+---
+
+## 11. Wykonanie: paper i Binance Futures
+
+### Rebalans
+
+```
+targets(t)  ──▶  bieżące pozycje (z trading_positions / z giełdy po reconcile)
+                         │
+                         ▼
+            Δqty_i = (w_i · equity / price_i) - qty_i   →  zaokrąglenie do SymbolRules
+                         │
+          ┌──────────────┴───────────────┐
+          ▼                              ▼
+  najpierw zmniejszenia            potem zwiększenia
+  (reduceOnly MARKET)              (MARKET, sprawdzenie marginu)
+```
+
+- Kolejność „najpierw redukcje” zwalnia margin przed nowymi pozycjami.
+- Paper: wypełnienie po **otwarciu następnej świecy 1h** + `slippage_pct`, opłata `fee_pct` (funkcje z
+  `paper_exchange`), funding naliczany co 8h do equity.
+- Testnet / live: `BinanceFuturesExchange.place` z idempotentnym `client_order_id` =
+  `q{account}-{rebalance_id}-{symbol}`, więc powtórzony task nie zdubluje zleceń. Przed rebalansem i po nim
+  wykonywany jest `reconcile` (giełda wygrywa, rozbieżności idą do `trading_events`, jak teraz).
+- Rebalans jest **transakcją logiczną**: wiersz `quant_rebalances` (status `planned → executing → done |
+  partial | failed`) z wagami docelowymi, zleceniami i odchyleniem wykonania od celu.
+
+### Model danych w `trading_*`
+
+- `trading_accounts.strategy`: `'setups'` (dotychczasowe) | `'formula'`. Silnik setupów pomija konta
+  `formula`, a `quant/execution` pomija `setups`.
+- `trading_positions` dla kont `formula`: jedna pozycja netto na symbol, bez SL/TP, `signal_id = NULL`,
+  `rebalance_id` w nowej kolumnie.
+- Equity snapshots, `trading_events` i kill switch bez zmian. Frontendowe widoki konta działają od razu
+  dla obu typów.
+
+### Bezpieczniki
+
+- Kill switch konta zatrzymuje rebalans i (opcjonalnie) zamyka wszystko.
+- Jeśli dzisiejsze wagi różnią się od wczorajszych o więcej niż `2 × max_turnover`, wykonywane jest tylko
+  `max_turnover`, a reszta czeka na kolejny rebalans. Chroni to przed błędem danych.
+- Brak świeżych barów (> 2h opóźnienia) albo pokrycie uniwersum < 80% oznacza brak rebalansu i zdarzenie `stale_data`.
+
+---
+
+## 12. Monitoring i emerytura
+
+Codziennie `quant/monitor` liczy dla każdego wzoru `paper` i `live` (wiersz w `quant_formula_daily`):
+realne IC (score z wczoraj vs dzisiejsze stopy zwrotu), PnL wkładu wzoru, odchylenie od backtestu.
+
+Reguły emerytury (automatyczne dla `paper`, z alertem i potwierdzeniem dla `live`):
+
+- 30-dniowe kroczące IC < 0 **i** t-stat < −1, czyli sygnał się odwrócił;
+- 20-dniowy drawdown wkładu wzoru > 3σ z backtestu;
+- korelacja z innym aktywnym wzorem > 0,85 (zostaje lepszy).
+
+Alerty: istniejący mechanizm e-mail (`harmonic_alerts`, szablony HTML) dostaje nowy typ zdarzeń
+(`formula.promoted`, `formula.retired`, `rebalance.failed`, `stale_data`).
+
+---
+
+## 13. Harmonogram
+
+Nowe metody `_run_quant_*` w `main_controller_sync.py` (+ wpisy w `METHOD_TO_TASK_MAPPING`), sterowane przez `cron_system_sync_job` (panel cron).
+Nowa kolejka Celery `quant_queue` (routing `src.celery_tasks.quant_tasks.*`).
+
+| Proces | Kiedy (UTC) | Co |
+|--------|-------------|----|
+| `_run_quant_bars_sync` | co godzinę :02 | dociągnięcie świec 1h i fundingu dla uniwersum |
+| `_run_quant_universe` | 1. dnia miesiąca 00:10 | przeliczenie uniwersum |
+| `_run_quant_rebalance` | codziennie 00:05 | sygnały aktywnych wzorów → wagi → rebalans kont `formula` |
+| `_run_quant_monitor` | codziennie 00:30 | metryki na żywo, reguły emerytury |
+| `_run_quant_generate` | codziennie 01:00 | LLM + random baseline → kandydaci |
+| `_run_quant_evaluate` | codziennie 01:15 | backtesty kandydatów (fan-out), progi, promocje do `paper` |
+
+Kolejność ma znaczenie: rebalans korzysta z wzorów zatwierdzonych **wczoraj**. Nowy wzór wchodzi do
+portfela najwcześniej następnego dnia, więc nie ma szansy wpłynąć na decyzję w tym samym cyklu.
+
+---
+
+## 14. Baza danych
+
+Nowe migracje (`Migration(n, ...)`). Wszystkie czasy w ms UTC, jak w reszcie projektu.
+
+```sql
+-- market_data
+quant_bars        (symbol text, open_time bigint, open, high, low, close, volume, quote_volume double precision,
+                   trades int, taker_buy_quote_volume double precision, PRIMARY KEY (symbol, open_time))
+quant_funding     (symbol text, funding_time bigint, rate double precision, PRIMARY KEY (symbol, funding_time))
+quant_universe    (id serial, symbol text, valid_from bigint, valid_to bigint NULL, rank int, reason text)
+
+-- generator
+quant_generation_runs (id serial, created_at bigint, generator text, provider text, model text,
+                       context_hash text, prompt_tokens int, output_tokens int, cost_usd numeric,
+                       n_proposed int, n_valid int, error text NULL)
+
+-- registry
+quant_formulas    (id serial, formula_hash text UNIQUE, formula text, canonical text, family text,
+                   hypothesis text, parent_hash text NULL, generation_run_id int NULL,
+                   status text, slot int NULL, dsl_version int, created_at bigint, status_changed_at bigint)
+quant_formula_events (id serial, formula_id int, at bigint, kind text, from_status text, to_status text,
+                      actor text, reason text, metrics_json jsonb)
+quant_outbox      (id bigserial, at bigint, topic text, payload_json jsonb,
+                   published_at bigint NULL)                       -- transactional outbox (sekcja 20)
+
+-- research
+quant_trials      (id serial, formula_id int NULL, formula_hash text, generation_run_id int, at bigint,
+                   outcome text, reject_reason text NULL)          -- księga prób: N dla deflated Sharpe
+quant_backtests   (id serial, formula_id int, period text, -- dev | validation | holdout | year:2024 | regime:up
+                   start_time bigint, end_time bigint, metrics_json jsonb, equity_json jsonb NULL,
+                   engine_version int, created_at bigint)
+
+-- portfolio / execution / monitor
+quant_targets     (id serial, account_id int, at bigint, weights_json jsonb, formulas_json jsonb)
+quant_rebalances  (id serial, account_id int, target_id int, status text, planned_at bigint,
+                   done_at bigint NULL, deviation double precision NULL, detail_json jsonb)
+quant_formula_daily (formula_id int, day date, ic double precision, rank_ic double precision,
+                     pnl_contrib double precision, PRIMARY KEY (formula_id, day))
+
+-- zmiany w istniejących
+ALTER TABLE trading_accounts  ADD COLUMN strategy text NOT NULL DEFAULT 'setups';
+ALTER TABLE trading_positions ADD COLUMN rebalance_id int NULL;
+```
+
+Janitor: `quant_backtests.equity_json` starsze niż 90 dni dla odrzuconych → NULL; `quant_trials` **nigdy**
+nie jest kasowane (to podstawa korekty statystycznej).
+
+---
+
+## 15. REST API
+
+`src/controller_rest_domain_quant.py`, `PREFIX = "/quant"`, `TAGS = ["Quant"]`.
+
+| Metoda i ścieżka | Kto | Co |
+|------------------|-----|----|
+| `GET /quant/formulas?status=` | user | lista wzorów z ostatnimi metrykami |
+| `GET /quant/formulas/{id}` | user | szczegóły, backtesty per okres, metryki na żywo |
+| `GET /quant/formulas/{id}/trace` | user | historia zdarzeń, genealogia (`parent_hash`) |
+| `POST /quant/formulas` | admin | ręczny wzór (przechodzi przez to samo sito) |
+| `POST /quant/formulas/validate` | user | parsowanie + wyjaśnienie błędu, bez zapisu (edytor na froncie) |
+| `POST /quant/formulas/{id}/backtest` | user | backtest na żądanie (`202` + polling, jak skan harmoników) |
+| `POST /quant/formulas/{id}/promote` | admin | `paper → live` (jedyna ręczna promocja) |
+| `POST /quant/formulas/{id}/retire` | admin | ręczna emerytura |
+| `GET /quant/dsl` | user | specyfikacja DSL-a (operatory, okna, limity), generowana z walidatora |
+| `GET /quant/generation-runs` | admin | historia wywołań LLM-a, koszt, odsetek poprawnych |
+| `GET /quant/trials/stats` | user | N prób, odsetek przejść per generator (LLM vs random) |
+| `GET /quant/universe?at=` | user | uniwersum w danej chwili |
+| `GET /quant/accounts/{id}/targets` | user | wagi docelowe vs wykonane, historia rebalansów |
+| `POST /quant/bars/backfill` | admin | jednorazowy backfill świec i fundingu |
+
+Konta `formula` tworzy się istniejącym `POST /trading/accounts` z `strategy: "formula"`.
+
+---
+
+## 16. Podział na mikroserwisy
+
+Granice modułów z sekcji 3 to granice przyszłych serwisów. Dziś to funkcje i taski Celery, później
+osobne deploymenty z tego samego (lub osobnego) obrazu.
+
+| Serwis docelowy | Z modułu | Posiada tabele | Wystawia | Konsumuje |
+|-----------------|----------|----------------|----------|-----------|
+| `quant-formula` (biblioteka) | `formula` | - | pakiet Python (`trading-ai-formula`), wersjonowany `dsl_version` | - |
+| `market-data` | `market_data` | `quant_bars`, `quant_funding`, `quant_universe` | `GET /bars/panel`, zdarzenie `bars.updated` | Binance fapi |
+| `alpha-research` | `research` + `generator` + `registry` | `quant_formulas*`, `quant_trials`, `quant_backtests`, `quant_generation_runs` | `GET /formulas/active`, zdarzenia `formula.promoted/retired` | `market-data`, LLM API |
+| `portfolio-execution` | `portfolio` + `execution` + `monitor` | `quant_targets`, `quant_rebalances`, `quant_formula_daily`, `trading_*` | API kont i rebalansów | `market-data`, `alpha-research`, Binance |
+| `api-gateway` (dzisiejszy REST) | `controller_rest_domain_*` | users, sessions | REST dla frontu | wszystkie powyższe |
+
+Uwagi praktyczne:
+
+- **Najpierw biblioteka `formula`.** Musi dać identyczne wyniki w `alpha-research` i
+  `portfolio-execution`, więc od początku jest czysta, z własnymi testami i `dsl_version`.
+- `market-data` to najlepszy pierwszy kandydat do wydzielenia: prosty kontrakt (panel barów), duży ruch
+  na DB, a później może obsłużyć także harmoniki zamiast `KlinesSource`.
+- Na start wszystko komunikuje się przez wspólnego Postgresa (osobne prefiksy) i Celery. Przy podziale
+  każdy serwis dostaje własny schemat, a zdarzenia idą przez RabbitMQ (exchange `quant.events`).
+- `portfolio-execution` trzyma klucze giełdowe. Jako osobny serwis z osobnym `ServiceAccount` i
+  NetworkPolicy (egress tylko do Binance) zmniejsza promień rażenia, co pasuje do narracji DevSecOps.
+- `alpha-research` trzyma klucz LLM-a i nie ma żadnych kluczy giełdowych. Nawet całkowicie
+  przejęty generator nie może złożyć zlecenia.
+
+---
+
+## 17. Testy
+
+Wszystkie w `tests/unit/` (bez DB i sieci, jak reszta), na syntetycznych panelach.
+
+- **Parser / walidator**: tabela poprawnych i błędnych wzorów, komunikaty błędów, kanonizacja
+  (`a+b` i `b+a` → ten sam hash), limity złożoności.
+- **Brak look-ahead (property test, najważniejszy)**: dla losowych poprawnych wzorów i losowego *t*
+  podmień wszystkie dane po *t* na szum. Wynik wiersza *t* musi być bit w bit identyczny. Ten sam test
+  dla `portfolio.weights` i dla całego backtestu (zmiana przyszłości nie zmienia wag z przeszłości).
+- **Operatory**: każdy `ts_*` i przekrojowy względem prostej referencyjnej implementacji w pętli.
+- **Backtest**: znane panele z ręcznie policzonym wynikiem (dwa aktywa, stały sygnał, znane koszty
+  i funding); wejście najwcześniej na *t+1*.
+- **Deflated Sharpe**: wartości referencyjne z publikacji.
+- **Portfel**: neutralność, limity wag i obrotu, vol targeting na znanej kowariancji.
+- **Rebalans**: fake exchange (jak testy `binance_futures`): kolejność redukcje → zwiększenia,
+  idempotencja `client_order_id`, częściowe wykonanie, reconcile.
+- **Generator**: fake LLM zwracający mieszankę dobrych, złych i zduplikowanych wzorów; wszystkie lądują
+  w `quant_trials` z właściwym `outcome`; limit budżetu przerywa przebieg.
+
+---
+
+## 18. Plan wdrożenia (fazy)
+
+Każda faza to osobny PR (lub kilka) z testami. Fazy F0–F2 nie dotykają pieniędzy ani LLM-a.
+
+| Faza | Zakres | Gotowe, gdy |
+|------|--------|-------------|
+| **F0 Dane** | `quant/market_data`, klient fapi, `quant_bars`/`quant_funding`/`quant_universe`, backfill 3 lat, sync godzinowy | panel 30 symboli × 3 lata w DB, uniwersum odtwarzalne w czasie |
+| **F1 DSL** | `quant/formula`: parser, walidator, kanonizacja, ewaluator, `GET /quant/dsl`, `POST /quant/formulas/validate` | test braku look-ahead zielony dla 1000 losowych wzorów |
+| **F2 Research** | backtester, metryki, protokół okien, deflated Sharpe, księga prób, 15 wzorów ręcznych, generator losowy | raport baseline'ów: które klasyczne wzory w ogóle przechodzą sito na tych danych |
+| **F3 Rejestr + LLM** | `quant/registry`, `quant/generator`, cykl dzienny, koszty, API wzorów | 2 tygodnie pracy dziennej; porównanie LLM vs random w `GET /quant/trials/stats` |
+| **F4 Paper** | `quant/portfolio`, `quant/execution` (paper), konta `strategy = 'formula'`, monitor, alerty | 30 dni paper; realne IC vs backtest w raporcie |
+| **F5 Testnet** | rebalans na Binance Futures testnet, reconcile, bezpieczniki | 30 dni testnetu bez rozbieżności nierozwiązanych przez reconcile |
+| **F6 Frontend** | widoki wzorów, genealogii, rebalansów, porównanie generatorów | - |
+| **F7 Podział** | wydzielenie `quant-formula` (pakiet) i `market-data` (serwis) | - |
+
+Decyzja „czy iść dalej” po **F2** (czy na tych danych da się w ogóle znaleźć coś, co przechodzi sito)
+i po **F3** (czy LLM jest lepszy od losowego generatora). Obie odpowiedzi mogą być negatywne i to też
+jest cenny wynik.
+
+Fazy F1 i F2 (czysta matematyka, dobrze zdefiniowane testy) dobrze nadają się na issue dla agent factory.
+Ograniczenie 600 zmienionych linii na PR wymusza podział na mniejsze kroki.
+
+---
+
+## 19. Otwarte decyzje
+
+1. **Rynek i uniwersum**: tylko krypto perpy (domyślnie) czy także akcje / ETF-y z Yahoo? Mieszanie
+   rynków z różnymi godzinami handlu komplikuje panel; proponuję zacząć od samego krypto.
+2. **Częstotliwość rebalansu**: 24h (domyślnie) czy 4h? 4h daje więcej danych do oceny, ale ~6× wyższe koszty.
+3. **Long/short neutralny czy long-only**: neutralny jest odporniejszy na bessę; long-only prostszy
+   i bez fundingu po stronie short.
+4. **Dostawca LLM**: istniejący OpenAI czy Anthropic; interfejs pozwala na oba i porównanie.
+5. **Holdout 60 dni i paper 30 dni**: kompromis między szybkością a wiarygodnością. Krótsze okresy
+   to więcej fałszywych alarmów.
+
+---
+
+## 20. Wzorce projektowe
+
+Wzorce dobrane tak, żeby **kontynuować to, co już jest w backendzie**, a nie wprowadzać drugi styl:
+fasady (`DatabaseFacade`, `ApiFacade`), fabryka tabel (`DatabasePostgreSQLFactory`), klasy `*Table` jako
+repozytoria, wstrzykiwanie zależności przez konstruktor (`TradingEngine(exchange_factory=..., strength_fn=...)`),
+ustawienia jako dataclassy z rejestrem pól (`RiskSettings` + `RISK_FIELDS`), dziennik zdarzeń
+(`trading_events`), serwisy wydzielone z orkiestratora (`analysis_services`).
+
+### 20.1 Wzorce przekrojowe (wszystkie moduły)
+
+| Wzorzec | Gdzie | Po co |
+|---------|-------|-------|
+| **Ports & Adapters (hexagonal), lekko** | każdy moduł: `ports.py` (Protocol), `adapters/`, `service.py` | logika nie wie, czy rozmawia z Postgresem, Binance czy fake'iem w teście; port to przyszły kontrakt REST/gRPC przy podziale na serwisy |
+| **Functional core, imperative shell** | `formula`, `research`, `portfolio`, plan w `execution` | obliczenia to czyste funkcje na numpy (łatwe testy, determinizm); I/O tylko na brzegach, w serwisach |
+| **Facade (publiczne API modułu)** | `quant/<moduł>/__init__.py` eksportuje tylko serwis i typy domenowe | inne moduły importują wyłącznie stąd; to granica przyszłego serwisu |
+| **Constructor injection + composition root** | `quant/wiring.py` buduje graf obiektów dla Celery i REST | jak `TradingEngine` dziś, ale w jednym miejscu; przy podziale każdy serwis ma własny `wiring.py` |
+| **Repository** | klasy `Quant*Table(AbstractTable)` | zgodne z obecną konwencją; bez ORM-a |
+| **Value Object** | `Bar`, `Panel`, `FormulaNode`, `TargetWeights`, `OrderIntent` (`@dataclass(frozen=True)`) | niemutowalne, porównywalne, bezpieczne do cache'owania |
+| **Settings jako dataclass + rejestr pól** | `QuantSettings`, nowe pola `RiskSettings` | ten sam mechanizm co `RISK_FIELDS`: opis, zakres, domyślna, formularz na froncie |
+| **Domain events + transactional outbox** | `quant_formula_events`, `quant_outbox` | zdarzenie zapisywane w tej samej transakcji co zmiana stanu; dziś czyta je scheduler, po podziale relay publikuje na RabbitMQ bez zmian w logice |
+
+Układ katalogów modułu:
+
+```
+src/quant/<moduł>/
+    __init__.py      # fasada: eksport serwisu i typów domenowych, nic więcej
+    domain.py        # value objects, enumy, wyjątki domenowe
+    ports.py         # Protocol-y zależności (repozytoria, klienci zewnętrzni)
+    service.py       # przypadki użycia (orkiestracja, I/O)
+    <logika>.py      # czyste funkcje / klasy bez I/O
+    adapters/        # implementacje portów: tabele Postgres, klient Binance, klient LLM
+```
+
+**Tabele w module, nie w `src/db/postgresql/tables/`.** Klasy `Quant*Table` leżą w `quant/<moduł>/adapters/`
+i są rejestrowane w `DatabasePostgreSQLFactory` (jak pozostałe, więc `init_db()`, migracje i janitor działają
+bez zmian). Przy wydzielaniu serwisu tabele wychodzą razem z modułem.
+
+**Granice egzekwowane w CI**: `import-linter` z kontraktami „`quant.formula` nie importuje nic z `src`”,
+„moduły `quant.*` importują się nawzajem tylko przez fasady”, „tylko `quant.execution` importuje
+`src.trading`”, „`quant.generator` nie importuje `src.trading` ani klientów giełd”. Dodatkowy krok lint
+w gate PRE-MERGE (wymaga zmiany `tox.ini`, czyli ręcznego PR-a).
+
+### 20.2 `formula`: DSL
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Interpreter** | sedno modułu: gramatyka → AST → ewaluacja na panelu |
+| **Composite** | AST to drzewo `Call(op, args)` / `Var(name)` / `Const(value)` / `Window(d)`; liście i węzły mają ten sam typ bazowy |
+| **Visitor (przez `match` / `singledispatch`)** | każdy przebieg po drzewie to osobna funkcja: `typecheck`, `canonicalize`, `fingerprint`, `complexity`, `warmup`, `evaluate`, `render`. Bez metod `accept()` w węzłach: węzły to czyste dane, nowy przebieg = nowa funkcja, nie zmiana klas |
+| **Registry (table-driven operators)** | jeden słownik `OPERATORS: Dict[str, OperatorSpec]` z nazwą, sygnaturą typów, rodzajem (`ts` / `cs` / `elementwise`), dozwolonymi oknami, implementacją numpy i opisem. Parser, walidator, ewaluator, `GET /quant/dsl` i prompt dla LLM-a czytają **to samo źródło** |
+| **Hash-consing (Flyweight)** | identyczne poddrzewa po kanonizacji mają ten sam fingerprint; ewaluator memoizuje wyniki po fingerprincie w ramach jednego panelu |
+| **Pratt parser** | parser operatorów z priorytetami; błędy z pozycją w tekście (`ParseError(pos, expected, got)`), które wracają do LLM-a jako informacja zwrotna |
+
+```python
+@dataclass(frozen=True)
+class OperatorSpec:
+    name: str
+    kind: Literal["elementwise", "ts", "cs"]
+    args: Tuple[ArgType, ...]          # SERIES | WINDOW | SCALAR
+    impl: Callable[..., np.ndarray]
+    doc: str                            # trafia do GET /quant/dsl i do promptu
+
+OPERATORS: Dict[str, OperatorSpec] = {
+    "ts_mean": OperatorSpec("ts_mean", "ts", (SERIES, WINDOW), ts_mean, "średnia z ostatnich d świec"),
+    "rank":    OperatorSpec("rank", "cs", (SERIES,), cs_rank, "ranking przekrojowy 0..1"),
+    ...
+}
+```
+
+Nowy operator = jeden wpis + implementacja + test referencyjny. Nic więcej nie trzeba zmieniać.
+
+### 20.3 `market_data`
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Adapter + Anti-Corruption Layer** | `BinanceFapiClient` tłumaczy odpowiedzi Binance (listy list, stringi) na `Bar` / `FundingRate`; nic poza adapterem nie zna formatu Binance |
+| **Repository** | `QuantBarsTable.upsert_many`, `panel(symbols, start, end)` |
+| **Effective dating (temporal pattern)** | `quant_universe` z `valid_from` / `valid_to`; zapytanie „uniwersum w chwili *t*” zamiast flag „aktywny” |
+| **Read model / materialized view** | `Panel` (macierze `T×N` + maska uniwersum) budowany raz na przebieg i współdzielony przez backtesty; później wynik endpointu `GET /bars/panel` |
+| **Idempotent upsert** | sync godzinowy i backfill mogą się nakładać i powtarzać bez skutków ubocznych |
+
+### 20.4 `research`: sito
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Pipeline (Chain of Responsibility)** | kandydat przechodzi przez etapy: `Parse → Dedupe → Sanity (coverage, turnover) → DevGate → ValidationGate → HoldoutGate`. Każdy etap zwraca `Pass` albo `Reject(stage, reason, metrics)`; pipeline zapisuje próbę w `quant_trials` **zawsze**, także przy odrzuceniu |
+| **Specification** | progi akceptacji jako składalne predykaty z powodem: `MinMetric("rank_ic_mean", 0.02) & MinMetric("icir", 0.3) & MaxCorrActive(0.7)`. Wynik zawiera listę niespełnionych warunków (do promptu i do UI). Te same specyfikacje służą regułom emerytury w `monitor` |
+| **Strategy** | `CostModel` (taker fee + slippage + funding), `SplitPolicy` (`WalkForwardSplit(dev_end=-180d, val_end=-60d)`), `MetricCalculator` w rejestrze metryk (jak operatory) |
+| **Template: wersja silnika** | `ENGINE_VERSION` w wynikach backtestu, jak `engine_version` przy patternach: zmiana mechaniki = nowa seria, stare wyniki nie mieszają się z nowymi |
+
+```python
+class Stage(Protocol):
+    name: str
+    def run(self, candidate: Candidate, ctx: EvalContext) -> StageResult: ...
+
+class Sieve:
+    def __init__(self, stages: Sequence[Stage], trials: TrialLedger): ...
+    def evaluate(self, candidate: Candidate, ctx: EvalContext) -> Verdict:
+        for stage in self.stages:
+            result = stage.run(candidate, ctx)
+            if not result.passed:
+                return self.trials.record(candidate, rejected_at=stage.name, result=result)
+        return self.trials.record(candidate, passed=True, result=result)
+```
+
+### 20.5 `generator`: LLM
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Strategy** | `FormulaGenerator` (Protocol) z implementacjami `LLMFormulaGenerator`, `RandomFormulaGenerator`, `ManualFormulaGenerator`; sito traktuje je identycznie, co umożliwia uczciwe porównanie |
+| **Adapter** | `LLMClient` (Protocol: `complete_structured(prompt, schema) -> dict`) z adapterami Anthropic / OpenAI; generator nie zna SDK dostawcy |
+| **Factory (z konfiguracji)** | `generator_from_settings(settings)` wybiera dostawcę i model, jak `binance_futures.from_env` |
+| **Builder** | `PromptContextBuilder` składa kontekst krok po kroku (spec DSL z rejestru operatorów, aktywne wzory, ostatnie próby, reżim rynku); każdy krok testowalny osobno, a wynik ma `context_hash` do audytu |
+| **Decorator** | `BudgetGuard(client, daily_limit_usd)` i `RecordingClient(client, runs_table)` owijają `LLMClient`: limit kosztu i zapis do `quant_generation_runs` bez zmiany logiki generatora |
+| **DTO + walidacja schematu** | odpowiedź LLM-a parsowana do `Proposal`; wszystko poza schematem jest odrzucane jako próba `rejected_schema` |
+
+### 20.6 `registry`: cykl życia
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **State machine (tablica przejść)** | `TRANSITIONS: Dict[(from, to), Guard]`, a nie klasy stanów GoF; `registry.transition(formula, to, actor, reason)` sprawdza, czy przejście jest dozwolone, wywołuje guard (Specification z 20.4) i zapisuje zdarzenie |
+| **Append-only audit log** | `quant_formula_events`; stan w `quant_formulas.status` to projekcja, historia jest pełna (`/trace`) |
+| **Transactional outbox** | zmiana statusu + zdarzenie + wpis w `quant_outbox` w jednej transakcji asyncpg |
+| **Strategy (polityka slotów)** | `SlotPolicy`: „wolny slot albo lepszy od najsłabszego o margines, maks. 1 podmiana na tydzień”; łatwa do podmiany bez ruszania maszyny stanów |
+| **Immutable entity + genealogia** | wzór nigdy nie jest edytowany; mutacja = nowy wiersz z `parent_hash` |
+
+### 20.7 `portfolio`
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Pipeline transformacji (kompozycja czystych funkcji)** | `normalize → combine → neutralize → vol_target → constrain`; każdy krok to `Callable[[Weights, Ctx], Weights]`, a kolejność to lista w konfiguracji |
+| **Strategy** | `Combiner` (`EqualWeight`, `IcirWeighted`), `RiskModel` (`SampleCov`, `LedoitWolf`) |
+| **Shared kernel** | ta sama funkcja `weights()` w backteście (`research`) i na żywo (`execution`); jedyne miejsce, gdzie dwa moduły dzielą kod poza `formula` |
+
+### 20.8 `execution`: rebalans
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Plan / Apply (Command)** | `plan_rebalance(targets, positions, prices, rules) -> RebalancePlan` (czysta funkcja: lista `OrderIntent`, najpierw redukcje), potem `apply(plan, venue)`. Plan zapisuje się w `quant_rebalances` przed wykonaniem, jak `terraform plan` przed `apply` |
+| **Adapter (Venue)** | `ExecutionVenue` (Protocol: `positions`, `place_market`, `rules`, `reconcile`) z `PaperVenue` (na `paper_exchange`) i `BinanceVenue` (na `BinanceFuturesExchange`); reużycie istniejącego kodu bez jego zmiany |
+| **Idempotency key** | `client_order_id = q{account}-{rebalance_id}-{symbol}`; powtórzony task niczego nie dubluje (jak w `LiveTrader.client_id`) |
+| **Saga (lekka)** | `planned → executing → done / partial / failed`; nie ma kompensacji wstecz, bo kompensacją jest **następny rebalans** liczony od faktycznych pozycji po reconcile |
+| **Reconciliation** | przed i po rebalansie; giełda wygrywa, rozbieżność = zdarzenie (jak teraz w `live.py`) |
+| **Guards / circuit breaker** | `KillSwitchGuard`, `StaleDataGuard`, `TurnoverSpikeGuard`, `DailyLossGuard` jako lista Specification sprawdzana przed `apply`; pierwsza porażka zatrzymuje rebalans z powodem w `trading_events` |
+
+### 20.9 `monitor`
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Specification** | reguły emerytury (`RollingIcBelow(0, window=30, t=-1)`, `DrawdownBeyondSigma(3)`, `CorrelatedWith(0.85)`), te same klocki co progi sita |
+| **Observer (przez zdarzenia z outboxa)** | alerty e-mail subskrybują zdarzenia `formula.*`, `rebalance.failed`, `stale_data`; monitor nie wie o e-mailach |
+
+### 20.10 Czego świadomie nie używamy
+
+- **ORM-a** (SQLAlchemy itp.): projekt ma spójne `AbstractTable` + asyncpg, drugi styl dostępu do DB
+  to tylko koszt.
+- **Klasycznego Visitora z `accept()`** i hierarchii klas węzłów: w Pythonie `match` na dataclassach
+  jest krótszy i nie wiąże danych z przebiegami.
+- **Generycznej szyny zdarzeń / CQRS / event sourcingu jako źródła prawdy**: outbox + tabela zdarzeń
+  wystarcza i da się go później podpiąć pod RabbitMQ bez przepisywania.
+- **Kontenera DI**: jeden ręczny `wiring.py` jest czytelniejszy i nie wymaga nowej zależności.
+- **Jednego orkiestratora „QuantSystem”**: to był problem `TechnicalAnalysis`, który trzeba było
+  później rozbijać na `analysis_services`. Tu orkiestracją są osobne taski Celery wołające serwisy
+  modułów.
