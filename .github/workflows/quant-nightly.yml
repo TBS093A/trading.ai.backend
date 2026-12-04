@@ -204,8 +204,20 @@ jobs:
           else
             export ANTHROPIC_API_KEY="$KEY"
           fi
+          rc=0
           tox -q -e quant-nightly -- src.quant.review issue --out quant-review \
-            --previous quant-review/previous.md --run-url "$RUN_URL"
+            --previous quant-review/previous.md --run-url "$RUN_URL" 2>&1 | tee quant-review/llm.log \
+            || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # An empty prepaid balance is a billing state, not a broken engine: warn instead of a red run
+            # every night. Any other failure (auth, schema, refusal) still fails the job.
+            if grep -q "credit balance is too low" quant-review/llm.log; then
+              echo "::warning::LLM review skipped: the Anthropic organization has no credits (Plans & Billing)"
+              echo "LLM review skipped: no Anthropic credits" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            exit "$rc"
+          fi
           url=$(gh issue create --repo "$REPO" --label "$LABEL" \
             --title "Quant nightly $(date -u +%F): $(cat quant-review/title.txt)" --body-file quant-review/body.md)
           echo "Review: $url" | tee -a "$GITHUB_STEP_SUMMARY"
