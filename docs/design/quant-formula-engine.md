@@ -113,7 +113,7 @@ bounded context z własnymi tabelami.
 | Moduł | Odpowiedzialność | I/O | Własne tabele |
 |-------|------------------|-----|---------------|
 | `quant/formula` | gramatyka DSL, parser → AST, walidacja, kanoniczna postać + hash, ewaluator na panelu `T×N` | **czysty**: zero DB i sieci | brak |
-| `quant/market_data` | pobieranie i przechowywanie świec 1h i fundingu, uniwersum w czasie (bez survivorship bias) | Binance fapi, DB | `quant_bars`, `quant_funding`, `quant_universe` |
+| `quant/market_data` | pobieranie i przechowywanie świec 1h i fundingu, uniwersum w czasie (bez survivorship bias) | Binance fapi, DB | `quant_contracts`, `quant_bars`, `quant_funding`, `quant_universe` |
 | `quant/research` | backtest przekrojowy, metryki, protokół oceny, deflated Sharpe | DB (odczyt barów), czysta matematyka | `quant_trials`, `quant_backtests` |
 | `quant/generator` | budowa kontekstu, wywołanie LLM-a, structured output, deduplikacja | LLM API, DB | `quant_generation_runs` |
 | `quant/registry` | cykl życia wzoru, sloty, reguły promocji | DB | `quant_formulas`, `quant_formula_events` |
@@ -219,12 +219,14 @@ rank(ts_mean(returns, 24) / ts_std(returns, 168)) - rank(funding)
 
 ### Źródło
 
-- Świece: Binance USDT-M `GET /fapi/v1/klines` (1h, do 1500 na stronę). Futures, nie spot: ceny muszą
+- Świece: Binance USDT-M `GET /fapi/v1/klines` (1h, 1000 na stronę, waga 5). Futures, nie spot: ceny muszą
   zgadzać się z rynkiem, na którym handlujemy.
-- Funding: `GET /fapi/v1/fundingRate` (co 8h).
-- Uniwersum: `GET /fapi/v1/ticker/24hr` + `exchangeInfo` (status `TRADING`, `contractType = PERPETUAL`).
-  Ranking wolumenu z własnych barów (30 dni wstecz), a nie z bieżącego tickera, żeby historyczne uniwersum
-  dało się odtworzyć.
+- Funding: `GET /fapi/v1/fundingRate` (zwykle co 8h, niektóre kontrakty częściej).
+- Katalog kontraktów (`quant_contracts`): `exchangeInfo` (perpetual, kwotowane w USDT) + `ticker/24hr`.
+  Śledzonych jest top 60 kontraktów `TRADING` wg wolumenu 24h (bez stablecoinów). Raz śledzony kontrakt
+  zostaje śledzony, a synchronizacja pomija go dopiero, gdy przestanie być `TRADING`.
+- Ranking **uniwersum** liczony jest z własnych barów (30 dni przed snapshotem), a nie z bieżącego tickera,
+  żeby historyczne uniwersum dało się odtworzyć.
 
 ### Przechowywanie
 
@@ -234,15 +236,24 @@ na Postgresa, ale warto dać `PRIMARY KEY (symbol, open_time)` i partycjonowanie
 
 ### Uniwersum bez survivorship bias
 
-`quant_universe(symbol, valid_from, valid_to)` przelicza się raz w miesiącu z barów. Backtest dla chwili
-*t* bierze tylko symbole ważne w *t*. Nigdy nie bierzemy „dzisiejszego top 30” dla całej historii, bo
+`quant_universe(snapshot_time, symbol, rank, quote_volume)`: snapshot na początek każdego miesiąca UTC,
+top 30 wg wolumenu USDT ze świec zamkniętych **przed** snapshotem, z min. 90% pokrycia świec w oknie
+(świeże listingi odpadają). Snapshot obowiązuje do następnego. Backtest dla chwili *t* bierze tylko
+symbole ze snapshotu obowiązującego w *t*. Nigdy nie bierzemy „dzisiejszego top 30” dla całej historii, bo
 dzisiejszy top 30 to z definicji te monety, które przetrwały i urosły.
+
+Przeliczenie jest pełne, deterministyczne i idempotentne (codziennie; doładowana historia od razu poprawia
+stare miesiące). Znane ograniczenie: kontrakty zdjęte z giełdy przed startem pobierania nie mają świec,
+więc dla najstarszych lat część survivorship bias zostaje.
 
 ### Jakość
 
 - Luki w świecach (przerwy w notowaniach, nowe listingi) dają `NaN`, nie interpolację.
 - Delisting: ostatnia cena zamyka pozycję w backteście (z kosztem), a symbol wypada z uniwersum.
-- Pobieranie inkrementalne co godzinę; pełny backfill raz, przez admina (jak backfill setupów).
+- Pobieranie przyrostowe co godzinę: każdy kontrakt od ostatniej zapisanej świecy, a nowy od początku
+  backfillu (3 lata). Przebieg ma budżet zapytań (600, z przerwą 0,25 s), więc pierwszy backfill rozkłada
+  się na kilka godzinnych przebiegów. Kontrakty aktualne idą przed backfillem, więc bieżące dane się
+  nie opóźniają. Zapisywane są tylko zamknięte świece, a zapis to upsert.
 
 ---
 
@@ -515,8 +526,8 @@ Nowa kolejka Celery `quant_queue` (routing `src.celery_tasks.quant_tasks.*`).
 
 | Proces | Kiedy (UTC) | Co |
 |--------|-------------|----|
-| `_run_quant_bars_sync` | co godzinę :02 | dociągnięcie świec 1h i fundingu dla uniwersum |
-| `_run_quant_universe` | 1. dnia miesiąca 00:10 | przeliczenie uniwersum |
+| `_run_quant_market_data_sync` | co godzinę :02 | katalog kontraktów, świece 1h i funding (kolejka `sync_queue`) |
+| `_run_quant_universe_rebuild` | codziennie 00:10 | przeliczenie snapshotów uniwersum (kolejka `sync_queue`) |
 | `_run_quant_rebalance` | codziennie 00:05 | sygnały aktywnych wzorów → wagi → rebalans kont `formula` |
 | `_run_quant_monitor` | codziennie 00:30 | metryki na żywo, reguły emerytury |
 | `_run_quant_generate` | codziennie 01:00 | LLM + random baseline → kandydaci |
@@ -536,7 +547,9 @@ Nowe migracje (`Migration(n, ...)`). Wszystkie czasy w ms UTC, jak w reszcie pro
 quant_bars        (symbol text, open_time bigint, open, high, low, close, volume, quote_volume double precision,
                    trades int, taker_buy_quote_volume double precision, PRIMARY KEY (symbol, open_time))
 quant_funding     (symbol text, funding_time bigint, rate double precision, PRIMARY KEY (symbol, funding_time))
-quant_universe    (id serial, symbol text, valid_from bigint, valid_to bigint NULL, rank int, reason text)
+quant_contracts   (symbol text PRIMARY KEY, base, quote, status text, onboard_date bigint, tracked boolean)
+quant_universe    (snapshot_time bigint, symbol text, rank int, quote_volume double precision,
+                   PRIMARY KEY (snapshot_time, symbol))
 
 -- generator
 quant_generation_runs (id serial, created_at bigint, generator text, provider text, model text,
@@ -609,7 +622,7 @@ osobne deploymenty z tego samego (lub osobnego) obrazu.
 | Serwis docelowy | Z modułu | Posiada tabele | Wystawia | Konsumuje |
 |-----------------|----------|----------------|----------|-----------|
 | `quant-formula` (biblioteka) | `formula` | - | pakiet Python (`trading-ai-formula`), wersjonowany `dsl_version` | - |
-| `market-data` | `market_data` | `quant_bars`, `quant_funding`, `quant_universe` | `GET /bars/panel`, zdarzenie `bars.updated` | Binance fapi |
+| `market-data` | `market_data` | `quant_contracts`, `quant_bars`, `quant_funding`, `quant_universe` | `GET /bars/panel`, zdarzenie `bars.updated` | Binance fapi |
 | `alpha-research` | `research` + `generator` + `registry` | `quant_formulas*`, `quant_trials`, `quant_backtests`, `quant_generation_runs` | `GET /formulas/active`, zdarzenia `formula.promoted/retired` | `market-data`, LLM API |
 | `portfolio-execution` | `portfolio` + `execution` + `monitor` | `quant_targets`, `quant_rebalances`, `quant_formula_daily`, `trading_*` | API kont i rebalansów | `market-data`, `alpha-research`, Binance |
 | `api-gateway` (dzisiejszy REST) | `controller_rest_domain_*` | users, sessions | REST dla frontu | wszystkie powyższe |
@@ -656,7 +669,7 @@ Każda faza to osobny PR (lub kilka) z testami. Fazy F0–F2 nie dotykają pieni
 
 | Faza | Zakres | Gotowe, gdy |
 |------|--------|-------------|
-| **F0 Dane** | `quant/market_data`, klient fapi, `quant_bars`/`quant_funding`/`quant_universe`, backfill 3 lat, sync godzinowy | panel 30 symboli × 3 lata w DB, uniwersum odtwarzalne w czasie |
+| **F0 Dane** | `quant/market_data`, klient fapi, `quant_contracts`/`quant_bars`/`quant_funding`/`quant_universe`, backfill 3 lat, sync godzinowy, `GET /quant/market-data/status`, `GET /quant/universe` | panel 30 symboli × 3 lata w DB, uniwersum odtwarzalne w czasie |
 | **F1 DSL** | `quant/formula`: parser, walidator, kanonizacja, ewaluator, `GET /quant/dsl`, `POST /quant/formulas/validate` | test braku look-ahead zielony dla 1000 losowych wzorów |
 | **F2 Research** | backtester, metryki, protokół okien, deflated Sharpe, księga prób, 15 wzorów ręcznych, generator losowy | raport baseline'ów: które klasyczne wzory w ogóle przechodzą sito na tych danych |
 | **F3 Rejestr + LLM** | `quant/registry`, `quant/generator`, cykl dzienny, koszty, API wzorów | 2 tygodnie pracy dziennej; porównanie LLM vs random w `GET /quant/trials/stats` |
@@ -764,7 +777,7 @@ Nowy operator = jeden wpis + implementacja + test referencyjny. Nic więcej nie 
 |---------|--------------|
 | **Adapter + Anti-Corruption Layer** | `BinanceFapiClient` tłumaczy odpowiedzi Binance (listy list, stringi) na `Bar` / `FundingRate`; nic poza adapterem nie zna formatu Binance |
 | **Repository** | `QuantBarsTable.upsert_many`, `panel(symbols, start, end)` |
-| **Effective dating (temporal pattern)** | `quant_universe` z `valid_from` / `valid_to`; zapytanie „uniwersum w chwili *t*” zamiast flag „aktywny” |
+| **Effective dating (temporal pattern)** | `quant_universe` jako snapshoty z `snapshot_time`; zapytanie „uniwersum w chwili *t*” (ostatni snapshot ≤ *t*) zamiast flag „aktywny” |
 | **Read model / materialized view** | `Panel` (macierze `T×N` + maska uniwersum) budowany raz na przebieg i współdzielony przez backtesty; później wynik endpointu `GET /bars/panel` |
 | **Idempotent upsert** | sync godzinowy i backfill mogą się nakładać i powtarzać bez skutków ubocznych |
 
