@@ -187,6 +187,9 @@ class MarketDataService:
 
     # ─────────── panel ───────────
 
+    async def first_bar_time(self) -> Optional[int]:
+        return await self.repo.first_bar_time()
+
     async def panel(self, start: int, end: int, symbols: Optional[Sequence[str]] = None) -> Panel:
         """Panel T x N; domyślnie kolumny = wszystkie kontrakty, które były w uniwersum w [start, end]."""
         snapshots = await self.repo.universe_snapshots(start, end)

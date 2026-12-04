@@ -308,6 +308,32 @@ Jeden backtest = ewaluacja panelu ~26k × 30 + wagi + koszty. W numpy to ułamek
 dziennie to mniej niż minuta na jednym workerze. Fan-out na Celery (`run_quant_backtest` per kandydat)
 przyda się dopiero przy setkach.
 
+### Implementacja (F2)
+
+- `src/quant/portfolio/weights.py`: z-score → winsoryzacja ±3σ → demean → skala do `gross_leverage` → limit
+  `max_weight` per strona. Mniej niż 5 kontraktów z sygnałem = brak pozycji.
+- `src/quant/research/backtest.py`: rebalans na zamknięciu świecy sygnału (`times[t] + 1h`), wejście po
+  `open[t+1]`, wyjście po `open[t+1+H]`; delisting w trakcie = ostatnie dostępne `close`. Funding sumowany ze
+  świec zamykających się o pełnej godzinie rozliczenia (co 8h). Wagi między rebalansami nie dryfują (obrót od
+  poprzednich wag docelowych). `ENGINE_VERSION = 1` w każdej próbie i backteście.
+- Reżimy: BTC w chwilach rebalansu, średnia 30 okresów i jej nachylenie z 7 okresów (`up` / `down` / `side`);
+  flaga `single_regime`, gdy Sharpe > 0 tylko w jednym reżimie (min. 30 okresów).
+- `icir` jest liczony per okres rebalansu (nie rocznie), stąd próg 0,1 zamiast 0,3.
+- DEV wzoru zaczyna się dopiero po jego warmupie (pierwszy uniwersum ≥ 5 kontraktów + najdłuższe okno), żeby
+  coverage i Sharpe nie karały wzoru za brak historii.
+- Sito: `Parse → Dedupe → Backtest → Sanity → Dev → Validation`. Sanity na DEV: `coverage ≥ 0,8`,
+  `turnover ≤ 0,6`, `n_periods ≥ 180`. `max_corr_active` dochodzi z rejestrem (F3), HOLDOUT przy promocji (F3):
+  panel sita kończy się przed początkiem HOLDOUT.
+- Księga prób: `N` dla deflated Sharpe = liczba **różnych** wzorów (fingerprint), wariancja z `sr_period` DEV
+  ostatniej oceny każdego. Powtórna ocena tego samego wzoru (baseline'y, backtest na żądanie) dopisuje próbę,
+  ale nie zawyża `N`. Generatory (`random`, później `llm`) mają dedupe z całą księgą.
+- Generatory w F2: `baseline` (15 wzorów ręcznych), `random` (losowe drzewa z gramatyki, seed), `adhoc`
+  (`POST /quant/formulas/backtest`). Przebiegi w `quant_generation_runs` (docelowo tabela modułu generator).
+- Taski `quant_tasks.research_run` i `quant_tasks.formula_backtest` na `analysis_queue` (CPU, jak fit modeli
+  harmonicznych); osobna `quant_queue` dopiero, gdy research zacznie blokować analizy.
+- REST: `POST /quant/research/runs` (admin), `GET /quant/research/runs[/{id}]`, `GET /quant/trials`,
+  `GET /quant/trials/stats`, `POST /quant/formulas/backtest` (202), `GET /quant/backtests/{fingerprint}`.
+
 ---
 
 ## 7. Protokół oceny: jak nie oszukać samego siebie
@@ -352,7 +378,7 @@ niej nieświadomie dopasowywać. Dlatego:
 | Etap | Warunki |
 |------|---------|
 | `candidate → backtested` | parsuje się, `coverage > 0,8`, `turnover < 0,6`, nie duplikat (`formula_hash`) |
-| `backtested → validated` | DEV: `rank_ic_mean > 0,02`, `icir > 0,3`, `sharpe_net > 1,0`; VALIDATION: `sharpe_net > 0,5` i ten sam znak IC; `max_corr_active < 0,7` |
+| `backtested → validated` | DEV: `rank_ic_mean > 0,02`, `icir > 0,1` (per okres rebalansu, ≈ 1,9 rocznie), `sharpe_net > 1,0`; VALIDATION: `sharpe_net > 0,5` i ten sam znak IC; `max_corr_active < 0,7` |
 | `validated → paper` | HOLDOUT: `sharpe_net > 0`; `deflated_sharpe > 0,95`; wolny slot **albo** lepszy od najsłabszego aktywnego o ≥ 0,3 Sharpe'a |
 | `paper → live` | ≥ 30 dni paper; realny IC na żywo > 0 i w 1σ od backtestu; **ręczna akceptacja admina** |
 
@@ -796,7 +822,7 @@ Nowy operator = jeden wpis + implementacja + test referencyjny. Nic więcej nie 
 | Wzorzec | Zastosowanie |
 |---------|--------------|
 | **Pipeline (Chain of Responsibility)** | kandydat przechodzi przez etapy: `Parse → Dedupe → Sanity (coverage, turnover) → DevGate → ValidationGate → HoldoutGate`. Każdy etap zwraca `Pass` albo `Reject(stage, reason, metrics)`; pipeline zapisuje próbę w `quant_trials` **zawsze**, także przy odrzuceniu |
-| **Specification** | progi akceptacji jako składalne predykaty z powodem: `MinMetric("rank_ic_mean", 0.02) & MinMetric("icir", 0.3) & MaxCorrActive(0.7)`. Wynik zawiera listę niespełnionych warunków (do promptu i do UI). Te same specyfikacje służą regułom emerytury w `monitor` |
+| **Specification** | progi akceptacji jako składalne predykaty z powodem: `MinMetric("rank_ic_mean", 0.02) & MinMetric("icir", 0.1) & MaxCorrActive(0.7)`. Wynik zawiera listę niespełnionych warunków (do promptu i do UI). Te same specyfikacje służą regułom emerytury w `monitor` |
 | **Strategy** | `CostModel` (taker fee + slippage + funding), `SplitPolicy` (`WalkForwardSplit(dev_end=-180d, val_end=-60d)`), `MetricCalculator` w rejestrze metryk (jak operatory) |
 | **Template: wersja silnika** | `ENGINE_VERSION` w wynikach backtestu, jak `engine_version` przy patternach: zmiana mechaniki = nowa seria, stare wyniki nie mieszają się z nowymi |
 

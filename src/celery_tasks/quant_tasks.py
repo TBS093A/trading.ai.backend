@@ -6,7 +6,11 @@ market_data_sync  - co godzinę: katalog kontraktów, świece 1h i funding z Bin
 universe_rebuild  - codziennie: snapshoty uniwersum na początek każdego miesiąca
                     (proces _run_quant_universe_rebuild albo POST /quant/universe/rebuild)
 
-Kolejka sync_queue: to głównie I/O. Backtesty (F2) dostaną osobną kolejkę quant_queue.
+research_run      - przebieg sita: 15 wzorów ręcznych albo n losowych (POST /quant/research/runs)
+formula_backtest  - backtest jednego wzoru na żądanie (POST /quant/formulas/backtest)
+
+Kolejki: market data na sync_queue (głównie I/O); research na analysis_queue (CPU, numpy - jak fit modeli
+harmonicznych). Osobna quant_queue dopiero, gdy research zacznie blokować analizy (zmiana w k8s).
 """
 
 import logging
@@ -22,11 +26,11 @@ from .utils import run_async_task_safely
 logger = logging.getLogger(__name__)
 
 
-async def _with_service(fn):
+async def _with_service(fn, build=wiring.market_data_service):
     db = DatabaseFacade().get_database_postgresql()
     await db.init_db()
     try:
-        return await fn(wiring.market_data_service(db))
+        return await fn(build(db))
     finally:
         await db.close_db()
 
@@ -57,3 +61,34 @@ def quant_universe_rebuild_task(self, now_ms: Optional[int] = None) -> Dict[str,
     logger.info(f"🌐 quant universe: {report['snapshots']} snapshotów, {report['members']} wpisów "
                 f"(ID: {self.request.id})")
     return {'success': True, 'task_id': self.request.id, 'report': report}
+
+
+@celery.task(bind=True, name='quant_tasks.research_run')
+def quant_research_run_task(self, generator: str = "baseline", n: Optional[int] = None,
+                            seed: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    now = now_ms or int(time.time() * 1000)
+    start = datetime.now()
+
+    async def run(service):
+        return await service.run(generator, now, n=n, seed=seed)
+
+    report = run_async_task_safely(_with_service, run, wiring.research_service)
+    logger.info(f"🔬 quant research {generator}: {report['candidates']} kandydatów, "
+                f"{report['validated']} przeszło sito, odrzuceni: {report['rejected_at']} (ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'run_id': report['run_id'],
+            'validated': report['validated'], 'rejected_at': report['rejected_at'],
+            'duration': str(datetime.now() - start)}
+
+
+@celery.task(bind=True, name='quant_tasks.formula_backtest')
+def quant_formula_backtest_task(self, formula: str, hypothesis: str = "",
+                                now_ms: Optional[int] = None) -> Dict[str, Any]:
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(service):
+        return await service.backtest_formula(formula, now, hypothesis)
+
+    result = run_async_task_safely(_with_service, run, wiring.research_service)
+    logger.info(f"🔬 quant backtest {result['fingerprint']}: {result['outcome']} na etapie {result['stage']} "
+                f"(ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'result': result}
