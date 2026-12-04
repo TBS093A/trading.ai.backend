@@ -1,7 +1,7 @@
 from .comunication import TelegramAPI
 from .llms import AnthropicAPI, OpenaiAPI
 from .exchanges import BinanceAPI, MexcAPI, KucoinAPI, YahooFinanceAPI
-from .exchanges import binance_futures
+from .exchanges import binance_data_vision, binance_futures
 from .news_services import CryptoPanicService, GNewsService, CoinDeskService
 from .storage import MinIOStorage, LocalStorage
 from typing import List
@@ -41,6 +41,10 @@ class ApiFabric:
                                        transport=None):
         """Klient USDⓈ-M Futures tylko do publicznych danych rynkowych (bez kluczy)."""
         return binance_futures.BinanceFuturesClient.public(base_url, transport)
+
+    def get_binance_data_vision_api(self, cache_dir=None, transport=None):
+        """Archiwa miesięczne data.binance.vision (świece 1h, funding) z cache na dysku - raport nocny quant."""
+        return binance_data_vision.BinanceDataVisionClient(cache_dir, transport)
 
     def get_mexc_api(self):
         return MexcAPI(

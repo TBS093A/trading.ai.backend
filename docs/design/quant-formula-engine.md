@@ -416,6 +416,25 @@ niej nieświadomie dopasowywać. Dlatego:
 - **Pytanie kontrolne**: czy wzory LLM-a przechodzą sito częściej niż losowe i czy lepiej działają na
   paper? Jeśli nie, LLM jest drogim generatorem losowym i warto to wiedzieć wcześnie.
 
+### Kalibracja sita i raport nocny (`.github/workflows/quant-nightly.yml`)
+
+Oba bez bazy, przez `research/offline.py` (ten sam `SieveContext`, `default_stages` i progi co produkcja;
+panel obcięty przed HOLDOUT). Zależności z `tox -e quant-nightly`.
+
+- **Kalibracja Monte Carlo** (`research/calibration.py`): rynki syntetyczne (czynnik rynkowy z betami,
+  szum idiosynkratyczny, funding) bez przewidywalności. 17 baseline'ów + 40 losowych wzorów na 4 panelach;
+  każdy zwalidowany to fałszywy alarm (próg: ≤ 5%). Na tych samych rynkach wszczepiony sygnał o znanym IC
+  (pole `trades`, AR(1) 0,95, dryf następnego dnia): czułość `rank(trades)` per IC (0,02 / 0,03 / 0,04 /
+  0,06), przy IC 0,06 ≥ 75%; kontrola `-rank(trades)` nigdy. Naruszenie = czerwony przebieg. Pierwszy
+  pomiar (1 panel): 0 / 27 fałszywych alarmów, IC 0,02 odpada na `dev_rank_ic` (granica progu), od 0,04
+  wykrywany zawsze.
+- **Raport na prawdziwych danych** (`src/quant/nightly.py`): archiwa miesięczne Binance Data Vision
+  (`src/api/exchanges/binance_data_vision.py`, cache na dysku i w `actions/cache`; działa z runnerów w USA,
+  gdzie /fapi zwraca 451) dla stałej listy 40 kandydatów; uniwersum w czasie tym samym `select_members` co
+  produkcja (`market_data/adapters/data_vision.py`). HOLDOUT nie jest nawet pobierany. 17 baseline'ów +
+  30 losowych wzorów (seed 42), raport DEV / VALIDATION + etapy odrzuceń + sumy SHA-256 archiwów. Nie pada
+  na wynikach - to regresja silnika na prawdziwych danych (archiwa zmieniają się raz w miesiącu).
+
 ---
 
 ## 8. Generator (LLM)
