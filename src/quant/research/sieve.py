@@ -117,9 +117,9 @@ def period_metrics(result: BacktestResult, ctx: SieveContext, fingerprint: str,
               "validation": (ctx.periods.validation.start, ctx.periods.validation.end)}
     out = {}
     for name, (start, end) in bounds.items():
-        sub = result.between(start, end)
+        sub = result.between(start, end, H)
         out[name] = {**core_metrics(sub, H), "start": start, "end": end}
-    dev = result.between(*bounds["dev"])
+    dev = result.between(*bounds["dev"], H)
     # N = różne wzory (ten sam wzór oceniony ponownie nie zawyża N), sam kandydat wliczony
     ledger = {**ctx.ledger, fingerprint: out["dev"]["sr_period"]}
     srs = np.asarray([v for v in ledger.values() if v is not None], dtype=float)

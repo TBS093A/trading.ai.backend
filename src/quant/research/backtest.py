@@ -81,9 +81,14 @@ class BacktestResult:
             weights=None if self.weights is None else self.weights[mask],
         )
 
-    def between(self, start: int, end: int) -> "BacktestResult":
-        """Rebalanse z chwilą w [start, end)."""
-        return self.select((self.times >= start) & (self.times < end))
+    def between(self, start: int, end: int, hold_hours: int) -> "BacktestResult":
+        """Rebalanse, których cały wynik leży w oknie: start <= chwila rebalansu i wyjście (chwila + hold_hours)
+        <= end. Rebalans otwarty przed granicą i zamknięty za nią nie należy do żadnego z sąsiednich okien -
+        inaczej ostatni dzień DEV / VALIDATION liczyłby się cenami z następnego okresu (z HOLDOUT włącznie).
+        IC dla dłuższych horyzontów (decay): obserwacja po end -> NaN."""
+        sub = self.select((self.times >= start) & (self.times + hold_hours * HOUR_MS <= end))
+        sub.decay = {h: np.where(sub.times + h * HOUR_MS <= end, v, np.nan) for h, v in sub.decay.items()}
+        return sub
 
     def __len__(self) -> int:
         return len(self.times)

@@ -12,7 +12,7 @@ from src.quant.portfolio import MIN_ASSETS, WeightSettings, target_weights
 from src.quant.research import (HAND_WRITTEN, BacktestSettings, CostModel, ResearchService, ResearchSettings,
                                 Sieve, SieveContext, Thresholds, core_metrics, default_stages,
                                 equity_curve, run_backtest, walk_forward)
-from src.quant.research.backtest import HOUR_MS, market_column, rankdata
+from src.quant.research.backtest import HOUR_MS, BacktestResult, market_column, rankdata
 from src.quant.research.baselines import random_candidates
 from src.quant.research.protocol import DAY_MS, MaxMetric, MinMetric, SameSign
 from src.quant.research.sieve import Candidate, first_universe_time
@@ -241,8 +241,26 @@ class TestSieve(unittest.TestCase):
         self.assertEqual(c.compiled.complexity.warmup, 719)
         self.assertEqual(c.metrics["dev"]["start"], START + 720 * HOUR_MS)
         self.assertEqual(c.metrics["dev"]["n_periods"], len(c.result.between(START + 720 * HOUR_MS,
-                                                                              c.metrics["dev"]["end"])))
+                                                                              c.metrics["dev"]["end"], 24)))
         self.assertGreater(c.metrics["dev"]["coverage"], 0.99)
+
+    def test_window_takes_rebalances_by_exit_time(self):
+        # #25: a rebalance opened before a boundary and closed after it belongs to neither window
+        H = 24
+        times = np.array([0, 24, 48]) * HOUR_MS
+        n = len(times)
+        res = BacktestResult(times=times, gross=np.ones(n), funding=np.zeros(n), cost=np.zeros(n), net=np.ones(n),
+                             turnover=np.zeros(n), ic=np.zeros(n), rank_ic=np.zeros(n), spread=np.zeros(n),
+                             coverage=np.ones(n), decay={4: np.ones(n), 168: np.ones(n)})
+        hours = lambda r: [int(t // HOUR_MS) for t in r.times]   # noqa: E731
+        dev = res.between(0, 36 * HOUR_MS, H)           # 24 -> 48 crosses the boundary at 36
+        self.assertEqual(hours(dev), [0])
+        val = res.between(36 * HOUR_MS, 96 * HOUR_MS, H)
+        self.assertEqual(hours(val), [48])               # 24 starts before the window
+        edge = res.between(0, 48 * HOUR_MS, H)           # exit exactly on the boundary still counts
+        self.assertEqual(hours(edge), [0, 24])
+        self.assertTrue(np.isnan(edge.decay[168]).all())  # a week after the window - not observed in it
+        self.assertEqual(list(edge.decay[4]), [1.0, 1.0])
 
     def test_baselines_and_random_compile(self):
         for _, text in HAND_WRITTEN:
