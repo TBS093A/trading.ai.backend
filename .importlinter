@@ -1,0 +1,77 @@
+# Module boundaries of src/quant (docs/design/quant-formula-engine.md, section 3 "Zasady zależności").
+# Checked in the pre-merge lint gate: lint-imports --config .importlinter
+# grimp parses the source statically - nothing is imported, so no project dependencies are needed.
+
+[importlinter]
+root_package = src
+include_external_packages = False
+
+[importlinter:contract:quant-pure-kernels]
+name = quant formula and risk import nothing from the project
+type = forbidden
+source_modules =
+    src.quant.formula
+    src.quant.risk
+forbidden_modules =
+    src.quant.market_data
+    src.quant.research
+    src.quant.generator
+    src.quant.registry
+    src.quant.portfolio
+    src.quant.execution
+    src.quant.monitor
+    src.quant.wiring
+    src.api
+    src.db
+    src.trading
+    src.harmonic_alerts
+
+[importlinter:contract:quant-trading-only-in-execution]
+name = only quant execution (and wiring) call src.trading
+type = forbidden
+source_modules =
+    src.quant.market_data
+    src.quant.research
+    src.quant.generator
+    src.quant.registry
+    src.quant.portfolio
+    src.quant.monitor
+forbidden_modules =
+    src.trading
+
+[importlinter:contract:quant-no-direct-db]
+name = quant modules get tables through ports from wiring, never src.db directly
+type = forbidden
+source_modules =
+    src.quant.formula
+    src.quant.risk
+    src.quant.market_data
+    src.quant.research
+    src.quant.generator
+    src.quant.registry
+    src.quant.portfolio
+    src.quant.execution
+    src.quant.monitor
+forbidden_modules =
+    src.db
+
+[importlinter:contract:quant-generator-no-exchanges]
+name = quant generator does not reach exchange clients
+type = forbidden
+source_modules =
+    src.quant.generator
+forbidden_modules =
+    src.api.exchanges
+    src.trading
+
+[importlinter:contract:quant-research-no-execution]
+name = quant research, portfolio and registry never depend on execution or monitor
+type = forbidden
+source_modules =
+    src.quant.research
+    src.quant.portfolio
+    src.quant.registry
+forbidden_modules =
+    src.quant.execution
+    src.quant.monitor
+    src.quant.generator

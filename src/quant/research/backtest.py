@@ -28,7 +28,8 @@ from ..risk import ExposureCache, RiskSettings
 # 2: neutralizacja faktorów ryzyka przed wagami (domyślnie beta do BTC).
 # 3: sygnał przez portfolio_signal (z-score z winsoryzacją, potem neutralizacja) - jak na koncie;
 #    wcześniej backtest neutralizował surowy score i przy wartościach odstających wagi różniły się od konta.
-ENGINE_VERSION = 3
+# 4: wybór kontraktów bez open[t+1] (świeca po sygnale); brak świecy wejścia = zlecenie niewykonane.
+ENGINE_VERSION = 4
 HOUR_MS = 3_600_000
 FUNDING_PERIOD_MS = 8 * HOUR_MS
 DECAY_HORIZONS = (4, 24, 72, 168)
@@ -68,6 +69,7 @@ class BacktestResult:
     coverage: np.ndarray         # kontrakty z sygnałem / kontrakty w uniwersum
     decay: Dict[int, np.ndarray] = field(default_factory=dict)   # horyzont (h) -> rank IC per rebalans
     regime: Optional[np.ndarray] = None                            # up | down | side (trend BTC) per rebalans
+    weights: Optional[np.ndarray] = None                           # [R, N] wagi docelowe ustalone w chwili rebalansu
 
     def select(self, mask: np.ndarray) -> "BacktestResult":
         return BacktestResult(
@@ -76,6 +78,7 @@ class BacktestResult:
             spread=self.spread[mask], coverage=self.coverage[mask],
             decay={h: v[mask] for h, v in self.decay.items()},
             regime=None if self.regime is None else self.regime[mask],
+            weights=None if self.weights is None else self.weights[mask],
         )
 
     def between(self, start: int, end: int) -> "BacktestResult":
@@ -153,16 +156,18 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
     out = {k: [] for k in ("times", "gross", "funding", "cost", "net", "turnover", "ic", "rank_ic", "spread",
                            "coverage")}
     decay = {h: [] for h in DECAY_HORIZONS}
-    btc = []
+    btc, held_weights = [], []
     previous = np.zeros(score.shape[1])
     settle = (times + HOUR_MS) % FUNDING_PERIOD_MS == 0
 
     for t in rows:
         entry_row, exit_row = t + 1, t + 1 + H
-        entry = open_[entry_row]
-        s = np.where(np.isnan(entry) | (entry <= 0), np.nan, score[t])
-        s = portfolio_signal([s], [1.0], exposures.at(t) if exposures.enabled else None)
+        # Wagi tylko z danych do świecy t włącznie - jak na koncie. Kontrakt bez świecy wejścia (luka,
+        # delisting) to zlecenie niewykonane: zwrot 0, a obrót i koszt liczone (ostrożnie, na niekorzyść).
+        s = portfolio_signal([score[t]], [1.0], exposures.at(t) if exposures.enabled else None)
         weights = target_weights(s, settings.weights)
+        entry = open_[entry_row]
+        entry = np.where(entry > 0, entry, np.nan)
         ret = _exit_prices(open_, close, entry_row, exit_row) / entry - 1.0     # surowa (NaN) - do IC
         held = slice(entry_row, exit_row)
         fund = (funding[held] * settle[held][:, None]).sum(axis=0)
@@ -172,6 +177,7 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
         turnover = float(np.abs(weights - previous).sum())
         cost = turnover * settings.costs.per_turnover
         previous = weights
+        held_weights.append(weights)
 
         out["times"].append(times[t] + HOUR_MS)
         out["gross"].append(gross)
@@ -195,8 +201,9 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
 
     arrays = {k: np.asarray(v, dtype=float) for k, v in out.items()}
     arrays["times"] = np.asarray(out["times"], dtype=np.int64)
+    weights_matrix = np.vstack(held_weights) if held_weights else np.zeros((0, score.shape[1]))
     return BacktestResult(**arrays, decay={h: np.asarray(v, dtype=float) for h, v in decay.items()},
-                          regime=market_regimes(np.asarray(btc, dtype=float)))
+                          regime=market_regimes(np.asarray(btc, dtype=float)), weights=weights_matrix)
 
 
 def market_regimes(btc_close: np.ndarray, window: int = 30, slope: int = 7) -> np.ndarray:

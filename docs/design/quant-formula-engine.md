@@ -117,13 +117,18 @@ bounded context z własnymi tabelami.
 | `quant/research` | backtest przekrojowy, metryki, protokół oceny, deflated Sharpe | DB (odczyt barów), czysta matematyka | `quant_trials`, `quant_backtests` |
 | `quant/generator` | budowa kontekstu, wywołanie LLM-a, structured output, deduplikacja | LLM API, DB | `quant_generation_runs` |
 | `quant/registry` | cykl życia wzoru, sloty, reguły promocji | DB | `quant_formulas`, `quant_formula_events` |
-| `quant/portfolio` | łączenie sygnałów aktywnych wzorów → wagi docelowe z limitami ryzyka | czysta matematyka + DB | `quant_targets` |
+| `quant/risk` | faktory ryzyka (`market`, `size`, `momentum`, `volatility`) i ich ekspozycje w chwili *t*, `ExposureCache` współdzielony przez sito i monitor | **czysty**: zero DB i sieci, nie importuje niczego z projektu | brak |
+| `quant/portfolio` | łączenie sygnałów aktywnych wzorów → neutralizacja na faktory → wagi docelowe z limitami ryzyka | czysta matematyka + DB | `quant_targets` |
 | `quant/execution` | różnica wag docelowych i bieżących → zlecenia; paper i live | `src/trading` | `quant_rebalances` (+ istniejące `trading_*`) |
 | `quant/monitor` | IC na żywo, dryf, kill rules, alerty | DB | `quant_formula_daily` |
 
 ### Zasady zależności
 
-- `formula` nie importuje niczego z projektu. To przyszła wspólna biblioteka (pakiet pip) dla wielu serwisów.
+- `formula` i `risk` nie importują niczego z projektu. `formula` to przyszła wspólna biblioteka (pakiet pip)
+  dla wielu serwisów.
+- Granice pilnuje `import-linter` (kontrakty w `.importlinter`, krok w bramce lint CI): `formula` i `risk`
+  bez zależności od reszty, tylko `execution` (i `wiring.py`) woła `src/trading`, moduły quant nie sięgają
+  do `src/db` (tabele dostają przez porty z `wiring.py`).
 - `research`, `portfolio` i `monitor` używają `formula` do ewaluacji. Wzór zawsze liczy się tym samym kodem
   w backteście i na żywo, więc nie ma rozjazdu „backtest liczy inaczej niż produkcja”.
 - Moduły nie czytają nawzajem swoich tabel. Komunikują się przez:
@@ -277,7 +282,9 @@ Dla każdej chwili rebalansu *t* (domyślnie 00:00 UTC):
 1. `score[t] = eval(formula)[t]`, maskowany uniwersum w *t*;
 2. `w[t] = portfolio.weights(score[t])`: ta sama funkcja co na żywo (sekcja 10);
 3. stopa zwrotu portfela od otwarcia *t+1* do otwarcia następnego rebalansu (wejście **po** sygnale, nigdy
-   na tej samej świecy);
+   na tej samej świecy). Wagi zależą wyłącznie od danych do *t*: to, czy świeca *t+1* istnieje, nie wpływa
+   na wybór kontraktów. Brak świecy wejścia = zlecenie niewykonane: noga ma zerowy wynik, ale koszt obrotu
+   zostaje naliczony (tak jak na żywo, gdzie decyzja zapada przed poznaniem następnej świecy);
 4. koszty: `fee_pct × |Δw|` (taker, domyślnie 0,05%) + `slippage_pct × |Δw|` + funding naliczany od pozycji
    co 8h (long płaci dodatni funding, short go dostaje).
 
@@ -316,13 +323,21 @@ przyda się dopiero przy setkach.
 - `src/quant/research/backtest.py`: rebalans na zamknięciu świecy sygnału (`times[t] + 1h`), wejście po
   `open[t+1]`, wyjście po `open[t+1+H]`; delisting w trakcie = ostatnie dostępne `close`. Funding sumowany ze
   świec zamykających się o pełnej godzinie rozliczenia (co 8h). Wagi między rebalansami nie dryfują (obrót od
-  poprzednich wag docelowych). `ENGINE_VERSION` w każdej próbie i backteście (obecnie 3: sygnał przez
-  `portfolio.portfolio_signal`, ten sam co na koncie).
+  poprzednich wag docelowych). `ENGINE_VERSION` w każdej próbie i backteście (obecnie 4):
+  - 3: sygnał przez `portfolio.portfolio_signal` (normalizacja + neutralizacja), ten sam co na koncie;
+  - 4: wybór kontraktów bez `open[t+1]`. Wcześniej kontrakt bez świecy w następnej godzinie wypadał z wag
+    przed ich policzeniem, czyli decyzja w *t* „wiedziała”, czy *t+1* nastąpi. Teraz brak świecy wejścia
+    = zlecenie niewykonane (wynik 0, koszt naliczony).
+- `BacktestResult.weights` (R×N): wagi, z którymi liczony jest każdy rebalans. Testy porównują je wprost
+  z wagami konta i między panelem oryginalnym a podmienionym po *t*.
 - Testy chroniące silnik:
   - `test_quant_formula.TestNoLookAhead`: 1000 losowych wzorów, podmiana danych po chwili t nie zmienia
     wyniku do t; test pada, gdy któryś operator albo zmienna DSL-a nie został w nim użyty;
   - `test_quant_lookahead`: brak look-ahead w całym potoku (ekspozycje na faktory, neutralizacja, wagi,
-    wynik backtestu) i zgodność backtest - konto (wagi z `build_targets` odtwarzają wynik brutto rebalansu);
+    wynik backtestu). Przyszłość po wierszu *k* zastępuje szum z ~20% brakujących świec i losowym
+    uniwersum; wagi i obrót każdego rebalansu z sygnałem do *k* włącznie (także w samym *k*) muszą być
+    identyczne. Do tego zgodność backtest - konto: wagi z `build_targets` = `BacktestResult.weights`
+    (`atol=1e-15`) i odtwarzają wynik brutto rebalansu;
   - `test_quant_golden`: metryki baseline'ów na deterministycznym panelu (z późnym listingiem, delistingiem,
     dziurami i zmiennym fundingiem) vs snapshot `tests/unit/data/quant_golden.json`. Zmiana liczb bez
     podbicia `ENGINE_VERSION` = czerwony CI z tabelą różnic; po świadomej zmianie
@@ -338,7 +353,7 @@ przyda się dopiero przy setkach.
 - Księga prób: `N` dla deflated Sharpe = liczba **różnych** wzorów (fingerprint), wariancja z `sr_period` DEV
   ostatniej oceny każdego. Powtórna ocena tego samego wzoru (baseline'y, backtest na żądanie) dopisuje próbę,
   ale nie zawyża `N`. Generatory (`random`, później `llm`) mają dedupe z całą księgą.
-- Generatory w F2: `baseline` (15 wzorów ręcznych), `random` (losowe drzewa z gramatyki, seed), `adhoc`
+- Generatory w F2: `baseline` (17 wzorów ręcznych, w tym 4 względem BTC: `btc_returns`, `resid_returns`), `random` (losowe drzewa z gramatyki, seed), `adhoc`
   (`POST /quant/formulas/backtest`). Przebiegi w `quant_generation_runs` (docelowo tabela modułu generator).
 - Taski `quant_tasks.research_run` i `quant_tasks.formula_backtest` na `analysis_queue` (CPU, jak fit modeli
   harmonicznych); osobna `quant_queue` dopiero, gdy research zacznie blokować analizy.
@@ -430,7 +445,10 @@ Liczony deterministycznie, mały (kilka tysięcy tokenów):
 - specyfikacja DSL-a: operatory, okna, ograniczenia; wygenerowana z kodu walidatora, więc zawsze aktualna;
 - aktywne wzory z metrykami DEV i z paper;
 - ostatnie ~30 prób z wynikami DEV i powodem odrzucenia (także błędy parsera, żeby model się uczył składni);
-- skrót reżimu rynku: zmienność, korelacja przekrojowa, trend BTC, średni funding (liczby, bez nazw);
+- skrót reżimu rynku: zmienność, korelacja przekrojowa, trend BTC, średni funding (liczby, bez nazw),
+  z ostatnich 30 dni **DEV**: okno kończy się przed początkiem VALIDATION (`walk_forward(...).validation.start`).
+  Gdyby prompt widział reżim VALIDATION, LLM mógłby dopasować wzór do okresu, na którym sito go potem
+  sprawdza (test `test_market_context_ends_before_validation`);
 - zadanie: np. „4 mutacje najlepszych + 4 nowe pomysły z rodzin, których brakuje w portfelu”.
 
 **Czego nie ma w prompcie**: nazw symboli, dat, liczb z VALIDATION/HOLDOUT, newsów (na start; newsy to
@@ -525,7 +543,10 @@ Dla każdego aktywnego wzoru *k* w chwili *t*:
 
 1. `s_k = winsorize(zscore(score_k[t]), 3)`: porównywalna skala między wzorami;
 2. łączenie: `s = Σ α_k · s_k`, gdzie `α_k` ∝ `max(icir_k, 0)` z paper (na start: równe wagi);
-3. neutralizacja: `s = demean(s)` (neutralność rynkowa); opcjonalnie neutralizacja bety do BTC;
+3. neutralizacja: reszta z regresji przekrojowej `s` na `[1, ekspozycje]` (wyraz wolny = neutralność
+   dolarowa). Domyślnie faktor `market` (beta do BTC, Blume-adjusted); konto wybiera listę w
+   `settings.neutralize` (`market`, `size`, `momentum`, `volatility`; pusta = tylko demean). Kroki 1-3 to
+   jedna funkcja `portfolio_signal`, wspólna dla backtestu i konta;
 4. wagi surowe: `w = s / Σ|s|` × `gross_leverage`;
 5. vol targeting: skalowanie do `target_vol_annual` z 30-dniowej kowariancji (shrinkage Ledoit-Wolf);
 6. limity: `|w_i| ≤ max_weight`, `Σ|Δw| ≤ max_turnover`, minimalna zmiana pozycji
@@ -822,7 +843,7 @@ Wszystkie w `tests/unit/` (bez DB i sieci, jak reszta), na syntetycznych panelac
   dla `portfolio.weights` i dla całego backtestu (zmiana przyszłości nie zmienia wag z przeszłości).
 - **Operatory**: każdy `ts_*` i przekrojowy względem prostej referencyjnej implementacji w pętli.
 - **Backtest**: znane panele z ręcznie policzonym wynikiem (dwa aktywa, stały sygnał, znane koszty
-  i funding); wejście najwcześniej na *t+1*.
+  i funding); wejście najwcześniej na *t+1*, a wagi w *t* nie zależą od istnienia świecy *t+1*.
 - **Deflated Sharpe**: wartości referencyjne z publikacji.
 - **Portfel**: neutralność, limity wag i obrotu, vol targeting na znanej kowariancji.
 - **Rebalans**: fake exchange (jak testy `binance_futures`): kolejność redukcje → zwiększenia,
@@ -840,7 +861,7 @@ Każda faza to osobny PR (lub kilka) z testami. Fazy F0–F2 nie dotykają pieni
 |------|--------|-------------|
 | **F0 Dane** | `quant/market_data`, klient fapi, `quant_contracts`/`quant_bars`/`quant_funding`/`quant_universe`, backfill 3 lat, sync godzinowy, `GET /quant/market-data/status`, `GET /quant/universe` | panel 30 symboli × 3 lata w DB, uniwersum odtwarzalne w czasie |
 | **F1 DSL** | `quant/formula`: parser, walidator, kanonizacja, ewaluator, `GET /quant/dsl`, `POST /quant/formulas/validate` | test braku look-ahead zielony dla 1000 losowych wzorów |
-| **F2 Research** | backtester, metryki, protokół okien, deflated Sharpe, księga prób, 15 wzorów ręcznych, generator losowy | raport baseline'ów: które klasyczne wzory w ogóle przechodzą sito na tych danych |
+| **F2 Research** | backtester, metryki, protokół okien, deflated Sharpe, księga prób, 17 wzorów ręcznych, generator losowy | raport baseline'ów: które klasyczne wzory w ogóle przechodzą sito na tych danych |
 | **F3 Rejestr + LLM** | `quant/registry`, `quant/generator`, cykl dzienny, koszty, API wzorów | 2 tygodnie pracy dziennej; porównanie LLM vs random w `GET /quant/trials/stats` |
 | **F4 Paper** | `quant/portfolio`, `quant/execution` (paper), konta `strategy = 'formula'`, monitor, alerty | 60 dni paper; realne IC vs backtest w raporcie |
 | **F5 Testnet** | rebalans na Binance Futures testnet, reconcile, bezpieczniki | 30 dni testnetu bez rozbieżności nierozwiązanych przez reconcile |
@@ -1020,7 +1041,15 @@ class Sieve:
 |---------|--------------|
 | **Pipeline transformacji (kompozycja czystych funkcji)** | `normalize → combine → neutralize → vol_target → constrain`; każdy krok to `Callable[[Weights, Ctx], Weights]`, a kolejność to lista w konfiguracji |
 | **Strategy** | `Combiner` (`EqualWeight`, `IcirWeighted`), `RiskModel` (`SampleCov`, `LedoitWolf`) |
-| **Shared kernel** | ta sama funkcja `weights()` w backteście (`research`) i na żywo (`execution`); jedyne miejsce, gdzie dwa moduły dzielą kod poza `formula` |
+| **Shared kernel** | ta sama funkcja `portfolio_signal()` + `target_weights()` w backteście (`research`) i na żywo (`execution`); test parzystości porównuje wagi wprost |
+
+### 20.7a `risk`
+
+| Wzorzec | Zastosowanie |
+|---------|--------------|
+| **Strategy + Registry** | `Factor(name, description, fn)`; słownik `FACTORS` to jedyna lista faktorów, ustawienia odwołują się po nazwie (jak `OPERATORS` w `formula`) |
+| **Value object** | `RiskSettings` (frozen, walidacja nazw w `__post_init__`) |
+| **Cache (memoizacja per panel)** | `ExposureCache`: ekspozycje liczone raz na wiersz i współdzielone przez wszystkie wzory w przebiegu sita i monitora |
 
 ### 20.8 `execution`: rebalans
 

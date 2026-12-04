@@ -1,7 +1,7 @@
 # PRE-MERGE DevSecOps gate on GitHub: a port of the PRE-MERGE stages of Jenkinsfile.build
 # (which runs on Gitea). Same tools, versions, thresholds and verdict script (ci-gate.py):
 #
-#   secret scan (gitleaks + tracked *.session) | lint (ruff) | unit tests + coverage threshold
+#   secret scan (gitleaks + tracked *.session) | lint (ruff + import-linter) | unit tests + coverage threshold
 #   | SAST (Semgrep) | SCA deps (Trivy fs) | image build + scan (Trivy image) | agent factory policy
 #   -> "pre-merge gate" job: merges the verdicts, writes the table to the run summary and to a
 #      sticky PR comment, fails if any gate failed.
@@ -32,6 +32,7 @@ env:
   MIN_COVERAGE: "25"            # Jenkins MIN_COVERAGE: raise as unit tests are added, never lower
   FAIL_SEVERITIES: CRITICAL,HIGH  # stricter than Jenkins (FAIL_ON_HIGH=false): deps and image had 0 HIGH on 2026-11-19
   RUFF_VERSION: "0.16.10"
+  IMPORT_LINTER_VERSION: "2.17"   # module boundaries of src/quant (.importlinter)
   GITLEAKS_IMAGE: zricethezav/gitleaks:v8.30.1
   TRIVY_IMAGE: aquasec/trivy:0.75.0
   SEMGREP_IMAGE: semgrep/semgrep
@@ -83,13 +84,15 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - name: ruff (fatal-error rule set, same as Jenkins)
+      - name: ruff (fatal-error rule set, same as Jenkins) + import-linter (quant module boundaries)
         run: |
           set -euo pipefail
-          pip install --quiet "ruff==$RUFF_VERSION"
+          pip install --quiet "ruff==$RUFF_VERSION" "import-linter==$IMPORT_LINTER_VERSION"
           rc=0
           ruff check --no-cache --output-format github --select E9,F63,F7,F82 . || rc=$?
-          python3 ci-gate.py result lint "$rc" "ruff E9,F63,F7,F82"
+          # static analysis (grimp parses the source), no project deps needed
+          PYTHONPATH="$PWD" lint-imports --no-cache .importlinter || rc=$?
+          python3 ci-gate.py result lint "$rc" "ruff E9,F63,F7,F82 + import-linter"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: gate-lint, path: gate-results.json, if-no-files-found: ignore }

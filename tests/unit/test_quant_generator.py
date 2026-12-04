@@ -245,6 +245,17 @@ class TestGeneratorService(unittest.TestCase):
         ctx = run(service.context(self.now))
         self.assertIn("rank(close", ctx.prompt)
 
+    def test_market_context_ends_before_validation(self):
+        """Prompt nie niesie reżimu z VALIDATION ani HOLDOUT - sito ocenia wzory na VALIDATION."""
+        from src.quant.research.protocol import walk_forward
+        service, _ = self.service(FakeLLM({"proposals": []}))
+        run(service.context(self.now))
+        rs = service.research.settings
+        periods = walk_forward(int(self.panel.times[0]), self.now, rs.validation_days, rs.holdout_days)
+        start, end = service.research.panels.requested
+        self.assertLess(end, periods.validation.start)
+        self.assertGreaterEqual(periods.validation.start - start, 30 * 24 * 3_600_000)
+
     def test_llm_failure_is_recorded(self):
         usage = LLMResult({}, "fake", "fake-1", 50, 10, 0.001)
         service, _ = self.service(FakeLLM(error=GeneratorError("model refused (cyber)", usage)))
