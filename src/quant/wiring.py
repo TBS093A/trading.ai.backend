@@ -8,9 +8,12 @@ import os
 import time
 from typing import Optional
 
+from .execution import ExecutionService, FormulaAccountSettings, PaperVenue
+from .execution.adapters.accounts import TradingAccounts
 from .generator import BudgetGuard, GeneratorService, GeneratorSettings
 from .market_data import MarketDataService, MarketDataSettings
 from .market_data.adapters.binance_fapi import BinanceFapiClient, Transport
+from .monitor import AlertDispatcher, MonitorService, MonitorSettings, recipients_from_env
 from .registry import RegistryService, RegistrySettings
 from .research import ResearchService, ResearchSettings
 
@@ -61,6 +64,38 @@ def generator_service(db, with_llm: bool = True,
 
     llm = llm_client(settings, spent_today) if with_llm else None
     return GeneratorService(llm, research, registry.repo, settings)
+
+
+def monitor_service(db) -> MonitorService:
+    research, registry = _alpha_research(db)
+    factory = db.get_factory()
+    return MonitorService(panels=research.panels, registry=registry, repo=factory.get_quant_monitor_table(),
+                          backtest=research.settings.backtest, settings=MonitorSettings(),
+                          outbox=factory.get_quant_registry_table())
+
+
+def execution_service(db) -> ExecutionService:
+    """Rebalans kont 'formula': wzory z rejestru, ICIR z monitora, alerty do outboxu rejestru."""
+    factory = db.get_factory()
+    repo = factory.get_quant_execution_table()
+    monitor = monitor_service(db)
+
+    def venue(account, settings: FormulaAccountSettings):
+        if account.get("exchange") != "paper":
+            raise ValueError(f"exchange {account.get('exchange')} not supported for formula accounts yet")
+        return PaperVenue(repo, settings.execution)
+
+    return ExecutionService(panels=monitor.panels, formulas=factory.get_quant_registry_table(),
+                            accounts=TradingAccounts(factory.get_trading_table()), repo=repo,
+                            venue_factory=venue, alphas=monitor, outbox=factory.get_quant_registry_table())
+
+
+def alert_dispatcher(db) -> AlertDispatcher:
+    from .. import harmonic_alerts
+    from ..config import config
+    smtp = harmonic_alerts.SmtpSettings.from_config(config)
+    send = None if smtp is None else (lambda to, subject, body: harmonic_alerts.send_email(smtp, to, subject, body))
+    return AlertDispatcher(db.get_factory().get_quant_registry_table(), send, recipients_from_env())
 
 
 def _alpha_research(db, settings: Optional[ResearchSettings] = None):

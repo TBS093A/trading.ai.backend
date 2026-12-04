@@ -11,6 +11,9 @@ formula_backtest  - backtest jednego wzoru na żądanie (POST /quant/formulas/ba
 manual_formula    - wzór admina przez to samo sito, wynik w rejestrze (POST /quant/formulas)
 generate          - codziennie 01:00: LLM + grupa kontrolna (proces _run_quant_generate, domyślnie wyłączony)
 registry_promote  - codziennie 01:30: validated -> paper (proces _run_quant_promote)
+rebalance         - codziennie 00:05: rebalans kont strategy='formula' (proces _run_quant_rebalance)
+monitor           - codziennie 00:30: realne IC wzorów, reguły emerytury (proces _run_quant_monitor)
+                    oba na końcu wysyłają alerty z quant_outbox (QUANT_ALERT_EMAILS + SMTP_*)
 
 Kolejki: market data na sync_queue (głównie I/O); research na analysis_queue (CPU, numpy - jak fit modeli
 harmonicznych). Osobna quant_queue dopiero, gdy research zacznie blokować analizy (zmiana w k8s).
@@ -140,4 +143,51 @@ def quant_registry_promote_task(self, now_ms: Optional[int] = None) -> Dict[str,
     report = run_async_task_safely(_with_service, run, wiring.registry_service)
     logger.info(f"🏁 quant promotion: promowane {report['promoted']}, odrzucone {len(report['rejected'])}, "
                 f"wygasłe {report['expired']}, czeka {len(report['waiting'])} (ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'report': report}
+
+
+async def _dispatch_alerts(db, now: int) -> dict:
+    try:
+        return await wiring.alert_dispatcher(db).dispatch(now)
+    except Exception as e:                                  # alert nie może wywrócić przebiegu
+        logger.error(f"quant alerts: {e}", exc_info=True)
+        return {"error": str(e)}
+
+
+async def _with_db(fn):
+    db = DatabaseFacade().get_database_postgresql()
+    await db.init_db()
+    try:
+        return await fn(db)
+    finally:
+        await db.close_db()
+
+
+@celery.task(bind=True, name='quant_tasks.rebalance')
+def quant_rebalance_task(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(db):
+        report = await wiring.execution_service(db).rebalance_all(now)
+        report["alerts"] = await _dispatch_alerts(db, now)
+        return report
+
+    report = run_async_task_safely(_with_db, run)
+    statuses = {k: v.get("status") for k, v in report["results"].items()}
+    logger.info(f"⚖️ quant rebalance: {report['accounts']} kont, {statuses} (ID: {self.request.id})")
+    return {'success': True, 'task_id': self.request.id, 'report': report}
+
+
+@celery.task(bind=True, name='quant_tasks.monitor')
+def quant_monitor_task(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    now = now_ms or int(time.time() * 1000)
+
+    async def run(db):
+        report = await wiring.monitor_service(db).run(now)
+        report["alerts"] = await _dispatch_alerts(db, now)
+        return report
+
+    report = run_async_task_safely(_with_db, run)
+    logger.info(f"🩺 quant monitor: {report['formulas']} wzorów, emerytura {len(report['retired'])}, "
+                f"sugestie live {len(report['suggested'])} (ID: {self.request.id})")
     return {'success': True, 'task_id': self.request.id, 'report': report}

@@ -1,4 +1,4 @@
-"""Unit testy endpointów DSL-a: GET /quant/dsl i POST /quant/formulas/validate."""
+"""Unit testy endpointów quant: DSL, research, rejestr, generator, konta wzorów (F4)."""
 
 import unittest
 
@@ -132,3 +132,64 @@ class TestRegistryApi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeTradingTable:
+    def __init__(self):
+        self.created = []
+        self.events = []
+
+    async def create_account(self, name, exchange, starting_equity, entry_mode, risk, filters, strategy="setups"):
+        self.created.append((name, exchange, starting_equity, risk, strategy))
+        return {"id": 9, "name": name, "strategy": strategy, "risk_json": risk}
+
+    async def log_event(self, account_id, kind, message, **kw):
+        self.events.append(kind)
+
+
+class FakeDb:
+    def __init__(self, table):
+        self.table = table
+
+    def get_factory(self):
+        return self
+
+    def get_trading_table(self):
+        return self.table
+
+
+class TestFormulaAccountsApi(unittest.TestCase):
+    def setUp(self):
+        app = FastAPI()
+        app.include_router(quant_api.router, prefix=quant_api.PREFIX)
+        app.dependency_overrides[require_auth] = lambda: None
+        app.dependency_overrides[require_admin] = lambda: None
+        self.table = FakeTradingTable()
+        app.dependency_overrides[quant_api.get_db] = lambda: FakeDb(self.table)
+        self.client = TestClient(app)
+        self.enqueued = []
+        self._original = quant_api._enqueue
+        quant_api._enqueue = lambda name, **kw: self.enqueued.append((name, kw)) or "task-2"
+
+    def tearDown(self):
+        quant_api._enqueue = self._original
+
+    def test_create_formula_account_with_defaults_and_override(self):
+        r = self.client.post("/quant/accounts", json={"name": "alpha", "starting_equity": 5000,
+                                                      "settings": {"max_weight": 0.05}})
+        self.assertEqual(r.status_code, 201, r.text)
+        name, exchange, equity, risk, strategy = self.table.created[0]
+        self.assertEqual((name, exchange, equity, strategy), ("alpha", "paper", 5000, "formula"))
+        self.assertEqual(risk["max_weight"], 0.05)
+        self.assertEqual(risk["target_vol_annual"], 0.2)
+        self.assertEqual(self.table.events, ["account_created"])
+
+    def test_unknown_settings_rejected(self):
+        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"leverage": 5}})
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(self.table.created, [])
+
+    def test_rebalance_and_monitor_enqueue(self):
+        self.assertEqual(self.client.post("/quant/rebalance").status_code, 202)
+        self.assertEqual(self.client.post("/quant/monitor").status_code, 202)
+        self.assertEqual([n for n, _ in self.enqueued], ["rebalance", "monitor"])

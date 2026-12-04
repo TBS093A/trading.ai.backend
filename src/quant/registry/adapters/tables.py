@@ -196,3 +196,16 @@ class QuantRegistryTable(AbstractTable):
         rows = await self._fetch(
             "SELECT * FROM quant_outbox WHERE published_at IS NULL ORDER BY id LIMIT $1", limit)
         return [{**dict(r), "payload_json": _load(r["payload_json"])} for r in rows]
+
+    async def publish(self, topic: str, payload: Dict[str, Any], at: int) -> None:
+        """Zdarzenie spoza przejścia statusu (execution, monitor) - port Outbox tych modułów."""
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO quant_outbox (at, topic, payload_json) VALUES ($1, $2, $3::jsonb)",
+                               at, topic, _json(payload))
+
+    async def outbox_mark_published(self, ids: Sequence[int], at: int) -> None:
+        if not ids:
+            return
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE quant_outbox SET published_at = $2 WHERE id = ANY($1::bigint[])",
+                               list(ids), at)

@@ -338,6 +338,15 @@ class TestEngine(unittest.TestCase):
         self.run_pair(engine, flat(11))
         self.assertEqual(len(table.signals), 1)
 
+    def test_formula_accounts_are_skipped(self):
+        engine, table, _ = make_engine([waiting_setup()])
+        table.accounts[1]["strategy"] = "formula"        # portfel wzorów quant - obsługuje src/quant/execution
+        self.run_pair(engine, flat(11))
+        self.assertEqual(table.signals, {})
+        table.accounts[1]["strategy"] = "setups"
+        self.run_pair(engine, flat(11))
+        self.assertEqual(len(table.signals), 1)
+
     def test_trend_filter_on_the_account(self):
         row = waiting_setup()
         row["pre_confluences_json"] = {"confluences": [{"type": "higher_tf_downtrend"}]}   # przeciw longowi

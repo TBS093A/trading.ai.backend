@@ -39,6 +39,7 @@ class TradingTable(AbstractTable):
             cash DOUBLE PRECISION NOT NULL,
             peak_equity DOUBLE PRECISION NOT NULL,
             entry_mode VARCHAR(20) NOT NULL DEFAULT 'touch',
+            strategy VARCHAR(20) NOT NULL DEFAULT 'setups',
             risk_json JSONB NOT NULL,
             filters_json JSONB NOT NULL DEFAULT '{}'::jsonb,
             enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -146,11 +147,12 @@ class TradingTable(AbstractTable):
     # ─────────── konta ───────────
 
     async def create_account(self, name: str, exchange: str, starting_equity: float, entry_mode: str,
-                             risk: Dict[str, Any], filters: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                             risk: Dict[str, Any], filters: Dict[str, Any],
+                             strategy: str = "setups") -> Optional[Dict[str, Any]]:
         return _decode(await self.fetch_one(
             """INSERT INTO trading_accounts (name, exchange, starting_equity, cash, peak_equity, entry_mode,
-                risk_json, filters_json) VALUES ($1, $2, $3, $3, $3, $4, $5, $6) RETURNING *""",
-            name, exchange, starting_equity, entry_mode, json.dumps(risk), json.dumps(filters),
+                risk_json, filters_json, strategy) VALUES ($1, $2, $3, $3, $3, $4, $5, $6, $7) RETURNING *""",
+            name, exchange, starting_equity, entry_mode, json.dumps(risk), json.dumps(filters), strategy,
         ))
 
     async def update_account(self, account_id: int, **fields) -> Optional[Dict[str, Any]]:
@@ -367,6 +369,13 @@ class TradingTable(AbstractTable):
             "INSERT INTO trading_equity (account_id, market_time, equity, cash, open_positions) VALUES ($1, $2, $3, $4, $5)",
             account_id, market_time, equity, cash, open_positions,
         )
+
+    async def equity_before(self, account_id: int, market_time: int) -> Optional[float]:
+        """Ostatni snapshot kapitału nie późniejszy niż market_time (None = brak)."""
+        row = await self.fetch_one(
+            """SELECT equity FROM trading_equity WHERE account_id = $1 AND market_time <= $2
+            ORDER BY market_time DESC LIMIT 1""", account_id, market_time)
+        return float(row["equity"]) if row else None
 
     async def equity_series(self, account_id: int, limit: int = 2000) -> List[Dict[str, Any]]:
         return await self.fetch_all(
