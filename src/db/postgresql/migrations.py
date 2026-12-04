@@ -135,6 +135,26 @@ MIGRATIONS: List[Migration] = [
              AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
                              WHERE c.system_sync_job_id = system_sync_job.id)""",
     ]),
+    # Konta wzorów quant (src/quant/execution): trading_accounts.strategy - 'setups' (silnik setupów,
+    # src/trading) albo 'formula' (rebalans portfela wzorów). Silnik setupów pomija konta 'formula'.
+    Migration(10, "trading_accounts_strategy",
+              "ALTER TABLE trading_accounts ADD COLUMN IF NOT EXISTS strategy VARCHAR(20) NOT NULL DEFAULT 'setups'"),
+    # Quant: codziennie 00:05 rebalans kont 'formula' (paper), 00:30 monitor wzorów (dzienne IC, reguły
+    # emerytury) i wysyłka alertów z outboxu. Paper nic nie kosztuje - wpisy włączone.
+    Migration(11, "quant_rebalance_monitor_cron", [
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_rebalance') ON CONFLICT (process) DO NOTHING",
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_monitor') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant portfolio rebalance - _run_quant_rebalance', id, 0, 5, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_rebalance'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant formula monitor - _run_quant_monitor', id, 0, 30, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_monitor'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+    ]),
 ]
 
 

@@ -497,7 +497,8 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
   `backtested → validated` do promocji, bo zależy od aktualnego zestawu aktywnych.
 - `paper → live` tylko ręcznie (admin): guard 30 dni na paper i wolny slot live. Porównanie z wynikami
   na żywo (IC live w 1σ od backtestu) dochodzi z modułem `monitor`.
-- Outbox: `formula.promoted` (→ paper, → live) i `formula.retired`. Publikację doda `execution` (F4).
+- Outbox: `formula.promoted` (→ paper, → live) i `formula.retired`. Wysyłkę (e-mail) robi `monitor` (F4);
+  `execution` nie potrzebuje zdarzeń - aktywne wzory czyta z rejestru przy każdym rebalansie.
 
 ---
 
@@ -535,6 +536,16 @@ Istniejące pola, które działają bez zmian: `daily_loss_limit_pct`, `max_draw
 `slippage_pct`, `leverage` (dźwignia giełdowa na symbol), kill switch.
 
 `POST /trading/risk/preview` dostaje wariant dla kont portfelowych: replay wag z backtestu aktywnych wzorów.
+
+### Implementacja (F4)
+
+- `src/quant/portfolio/combine.py`: `normalize`, `formula_alphas`, `combine_scores`, `ledoit_wolf`,
+  `vol_target`, `limit_turnover`, `build_targets` (pełny potok); kroki 3-4 i `max_weight` to ta sama
+  `target_weights`, której używa backtest. Vol targeting ma górny limit `max_gross` (domyślnie 2,0).
+- Pierwsze budowanie portfela (brak pozycji) idzie bez limitu obrotu - inaczej trwałoby kilka dni.
+- Ustawienia portfela i wykonania nie są w `RiskSettings` (to model kont setupów), tylko w
+  `FormulaAccountSettings` (`PortfolioSettings` + `ExecutionSettings` + `formula_statuses`), zapisywanym w
+  `risk_json` konta `formula`. `POST /trading/risk/preview` dla kont portfelowych - później (F6).
 
 ---
 
@@ -579,6 +590,26 @@ targets(t)  ──▶  bieżące pozycje (z trading_positions / z giełdy po rec
   `max_turnover`, a reszta czeka na kolejny rebalans. Chroni to przed błędem danych.
 - Brak świeżych barów (> 2h opóźnienia) albo pokrycie uniwersum < 80% oznacza brak rebalansu i zdarzenie `stale_data`.
 
+### Implementacja (F4, paper)
+
+- `src/quant/execution`: `plan_rebalance` (czysta funkcja; przejście przez zero = dwa zlecenia `-r` / `-i`,
+  zamknięcie do zera zawsze, nawet poniżej `min_trade_notional`), `PaperVenue` (port `ExecutionVenue`),
+  guardy jako łańcuch (`KillSwitchGuard`, `StaleDataGuard`, `DailyLossGuard`, `TurnoverSpikeGuard`),
+  `ExecutionService.rebalance_all` (`_run_quant_rebalance`, 00:05 UTC).
+- **Odstępstwo od modelu danych**: pozycje netto są w `quant_positions` (PK konto + symbol), wypełnienia w
+  `quant_fills` (`client_order_id` UNIQUE), a nie w `trading_positions` - tamta tabela ma `signal_id`, `sl`,
+  `tp` jako NOT NULL i obsługuje sygnały setupów. Wspólne zostają: `trading_accounts` (`strategy`, migracja
+  10), `trading_equity`, `trading_events`, kill switch. Silnik setupów pomija konta `formula`.
+- Cena wypełnienia paper = close ostatniej zamkniętej świecy (= open następnej) ± `slippage_pct`.
+  Funding: rozliczenia co 8h między poprzednim a bieżącym rebalansem, po stawkach z panelu.
+- Gotówka konta jest liczona z pozycji (`starting_equity + Σ(realized − fees + funding)`), nie przyrostowo,
+  więc wznowienie przerwanego przebiegu (status `planned` / `executing`) nic nie liczy podwójnie; zlecenia
+  wznowionego przebiegu mają te same `client_order_id` i nie są składane drugi raz.
+- `TurnoverSpikeGuard` tylko ostrzega (zdarzenie + alert): obrót i tak jest przycięty do `max_turnover` w
+  `build_targets`. Drawdown od szczytu ≥ `max_drawdown_stop_pct` włącza kill switch konta.
+- Tabele: `quant_rebalances` (UNIQUE konto + slot), `quant_targets` (wagi i wzory z `alpha` per rebalans),
+  `quant_positions`, `quant_fills`. Konto: `POST /quant/accounts` (admin).
+
 ---
 
 ## 12. Monitoring i emerytura
@@ -594,6 +625,25 @@ Reguły emerytury (automatyczne dla `paper`, z alertem i potwierdzeniem dla `liv
 
 Alerty: istniejący mechanizm e-mail (`harmonic_alerts`, szablony HTML) dostaje nowy typ zdarzeń
 (`formula.promoted`, `formula.retired`, `rebalance.failed`, `stale_data`).
+
+### Implementacja (F4)
+
+- `src/quant/monitor` (`_run_quant_monitor`, 00:30 UTC): backtest każdego aktywnego wzoru na panelu z
+  ostatnich 240 dni; dni od wejścia na paper (pierwszy zapisany dzień albo `status_changed_at`) trafiają do
+  `quant_formula_daily` (`ic`, `rank_ic`, `net` - samodzielny wynik wzoru po kosztach, `turnover`). To dane,
+  których selekcja nie widziała, więc to "realne IC".
+- Reguły (`rules.py`): rank IC z 30 dni (min. 20) < 0 i t < −1; drawdown z 20 dni > 3σ·√20, gdzie σ to
+  dzienna zmienność wyniku wzoru sprzed paper (min. 30 dni); korelacja score'ów > 0,85 → odpada niższy
+  `score`. Paper → `retired` przez `RegistryService.retire` (aktor `monitor`), live → alert
+  `formula.retire_suggested` (bez zmiany statusu; powtarza się codziennie, dopóki warunek trwa).
+- `MonitorService.icirs` jest portem `AlphaSource` dla execution: `α_k` ∝ ICIR z ostatnich 30 dni paper
+  (min. 10 dni, inaczej równe wagi).
+- Raport celu F4: `GET /quant/monitor/report` - per wzór realne rank IC / IC / ICIR / Sharpe / drawdown
+  obok DEV / VALIDATION / HOLDOUT z rejestru i `real_vs_dev_rank_ic`.
+- Alerty: `AlertDispatcher` czyta `quant_outbox` (zdarzenia rejestru + execution + monitor), wysyła jeden
+  mail zbiorczy (tekst, nie szablon HTML setupów) na adresy z `QUANT_ALERT_EMAILS` przez `SMTP_*` i oznacza
+  zdarzenia jako opublikowane. Bez SMTP albo adresów zdarzenia czekają. Wywoływany na końcu tasków
+  rebalansu i monitora.
 
 ---
 

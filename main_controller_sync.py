@@ -24,8 +24,9 @@ from src.celery_tasks.analysis_tasks import (
 )
 from src import harmonic_scan
 from src.celery_tasks.maintenance_tasks import db_janitor_task
-from src.celery_tasks.quant_tasks import (quant_generate_task, quant_market_data_sync_task,
-                                          quant_registry_promote_task, quant_universe_rebuild_task)
+from src.celery_tasks.quant_tasks import (quant_generate_task, quant_market_data_sync_task, quant_monitor_task,
+                                          quant_rebalance_task, quant_registry_promote_task,
+                                          quant_universe_rebuild_task)
 from src.controller_rest_celery_worker import get_celery_app
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,8 @@ METHOD_TO_TASK_MAPPING = {
     '_run_quant_universe_rebuild': 'quant_tasks.universe_rebuild',
     '_run_quant_promote': 'quant_tasks.registry_promote',
     '_run_quant_generate': 'quant_tasks.generate',
+    '_run_quant_rebalance': 'quant_tasks.rebalance',
+    '_run_quant_monitor': 'quant_tasks.monitor',
     'run_full_sync_workflow': 'run_full_sync_workflow'  # Special case
 }
 
@@ -608,6 +611,32 @@ class SyncController:
             return [task_result]
         except Exception as e:
             logger.error(f"Błąd podczas wysyłania promocji wzorów quant: {e}")
+            logger.error(traceback.format_exc())
+            return []
+
+    @sync_with_cron_db
+    @prevent_duplicate_tasks
+    async def _run_quant_rebalance(self) -> List[AsyncResult]:
+        """Codziennie: rebalans kont wzorów strategy='formula' (src/quant/execution)."""
+        try:
+            task_result = quant_rebalance_task.apply_async(queue='analysis_queue', priority=3)
+            logger.info(f"✅ Wysłano quant rebalance: task_id={task_result.id}")
+            return [task_result]
+        except Exception as e:
+            logger.error(f"Błąd podczas wysyłania rebalansu quant: {e}")
+            logger.error(traceback.format_exc())
+            return []
+
+    @sync_with_cron_db
+    @prevent_duplicate_tasks
+    async def _run_quant_monitor(self) -> List[AsyncResult]:
+        """Codziennie: realne IC aktywnych wzorów i reguły emerytury (src/quant/monitor)."""
+        try:
+            task_result = quant_monitor_task.apply_async(queue='analysis_queue', priority=2)
+            logger.info(f"✅ Wysłano quant monitor: task_id={task_result.id}")
+            return [task_result]
+        except Exception as e:
+            logger.error(f"Błąd podczas wysyłania monitora wzorów quant: {e}")
             logger.error(traceback.format_exc())
             return []
 

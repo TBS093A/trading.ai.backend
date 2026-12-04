@@ -118,6 +118,8 @@ class TradingEngine:
     async def process_pair(self, asset_id: int, interval: str, symbol: str, klines: List[Dict]) -> Dict[str, Any]:
         out = {}
         for account in await self.table.list_accounts(enabled_only=True):
+            if account.get("strategy", "setups") != "setups":
+                continue        # konta wzorów quant (strategy='formula') obsługuje src/quant/execution
             if account["exchange"] != "paper" and account["exchange"] not in binance_futures.LIVE_EXCHANGES:
                 continue
             try:
@@ -421,6 +423,8 @@ class TradingEngine:
     async def snapshot(self, market_time: int) -> int:
         n = 0
         for account in await self.table.list_accounts():
+            if account.get("strategy", "setups") != "setups":
+                continue        # kapitał kont wzorów zapisuje rebalans quant
             open_positions = await self.table.positions(account["id"], status="open")
             unrealized = sum(px.pnl(p["direction"], p["entry_price"], p["mark_price"], p["qty"])
                              for p in open_positions if p.get("mark_price") is not None)

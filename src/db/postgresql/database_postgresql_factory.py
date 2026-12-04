@@ -1,7 +1,9 @@
 import re
 from typing import Dict, List, Type
 from .tables import *
+from ...quant.execution.adapters.tables import QuantExecutionTable
 from ...quant.market_data.adapters.tables import QuantMarketDataTable
+from ...quant.monitor.adapters.tables import QuantMonitorTable
 from ...quant.registry.adapters.tables import QuantRegistryTable
 from ...quant.research.adapters.tables import QuantResearchTable
 import asyncpg
@@ -62,6 +64,8 @@ class DatabasePostgreSQLFactory:
         'quant_contracts': QuantMarketDataTable,
         'quant_trials': QuantResearchTable,
         'quant_formulas': QuantRegistryTable,
+        'quant_rebalances': QuantExecutionTable,
+        'quant_formula_daily': QuantMonitorTable,
     }
     
     def __init__(self, pool: asyncpg.Pool):
@@ -171,6 +175,14 @@ class DatabasePostgreSQLFactory:
     def get_quant_registry_table(self) -> QuantRegistryTable:
         """Quant registry: wzory, historia zdarzeń, outbox (src/quant/registry)."""
         return self.get_table('quant_formulas')
+
+    def get_quant_execution_table(self) -> QuantExecutionTable:
+        """Quant execution: rebalanse, wagi docelowe, pozycje netto, wypełnienia (src/quant/execution)."""
+        return self.get_table('quant_rebalances')
+
+    def get_quant_monitor_table(self) -> QuantMonitorTable:
+        """Quant monitor: dzienne IC i PnL wzorów paper / live (src/quant/monitor)."""
+        return self.get_table('quant_formula_daily')
 
     def get_all_tables(self) -> Dict[str, AbstractTable]:
         """Zwraca wszystkie tabele."""

@@ -18,6 +18,15 @@ POST /quant/registry/promote     (admin) przebieg promocji validated -> paper te
 GET  /quant/generator/context    (admin) podgląd promptu LLM-a (bez wywołania i kosztu).
 POST /quant/generator/run        (admin) przebieg generatora LLM + grupa kontrolna teraz (202).
 
+F4 - portfel wzorów na koncie paper, monitor:
+POST /quant/accounts             (admin) konto paper strategy='formula' (ustawienia portfela / wykonania).
+GET  /quant/accounts             konta wzorów: kapitał, pozycje netto, ostatnie wagi docelowe.
+GET  /quant/accounts/{id}        jedno konto; /rebalances - historia rebalansów z wagami; /fills - wypełnienia.
+POST /quant/rebalance            (admin) rebalans teraz (202); normalnie codziennie 00:05 UTC.
+POST /quant/monitor              (admin) monitor teraz (202); normalnie codziennie 00:30 UTC.
+GET  /quant/monitor/report       realne IC vs backtest (DEV / VALIDATION / HOLDOUT) per aktywny wzór.
+GET  /quant/formulas/{id}/daily  dzienne IC, rank IC i wynik wzoru od wejścia na paper.
+
 F2 - research (sito, księga prób, baseline'y):
 POST /quant/research/runs        (admin) {"generator": "baseline"|"random", "n", "seed"} -> task_id
                                  (Celery, analysis_queue); każdy kandydat trafia do księgi prób.
@@ -49,7 +58,7 @@ from pydantic import BaseModel, Field
 from .auth import AuthUser, require_admin, require_auth
 from .db.database_facade import DatabaseFacade
 from .db.postgresql.database_postgresql import DatabasePostgreSQL
-from .quant import formula, registry, wiring
+from .quant import execution, formula, registry, wiring
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +111,9 @@ def _enqueue(task_name: str, **kwargs) -> str:
                    "backtest": (quant_tasks.quant_formula_backtest_task, "analysis_queue"),
                    "manual": (quant_tasks.quant_manual_formula_task, "analysis_queue"),
                    "promote": (quant_tasks.quant_registry_promote_task, "analysis_queue"),
-                   "generate": (quant_tasks.quant_generate_task, "analysis_queue")}[task_name]
+                   "generate": (quant_tasks.quant_generate_task, "analysis_queue"),
+                   "rebalance": (quant_tasks.quant_rebalance_task, "analysis_queue"),
+                   "monitor": (quant_tasks.quant_monitor_task, "analysis_queue")}[task_name]
     return task.apply_async(kwargs=kwargs, queue=queue).id
 
 
@@ -234,6 +245,92 @@ async def run_generator(current_user: AuthUser = Depends(require_admin)):
 async def run_promotion(current_user: AuthUser = Depends(require_admin)):
     """Przebieg promocji teraz (normalnie codziennie 01:30 UTC)."""
     return {"task_id": await asyncio.to_thread(_enqueue, "promote")}
+
+
+# ─────────── F4: konta wzorów, rebalans, monitor ───────────
+
+async def get_execution():
+    return wiring.execution_service(await get_db())
+
+
+async def get_monitor():
+    return wiring.monitor_service(await get_db())
+
+
+class FormulaAccountIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    starting_equity: float = Field(default=10_000.0, gt=0, le=1e9)
+    settings: dict = Field(default_factory=dict, description="PortfolioSettings + ExecutionSettings + "
+                                                             "formula_statuses; brakujące = domyślne")
+
+
+@router.post("/accounts", status_code=201)
+async def create_formula_account(body: FormulaAccountIn, current_user: AuthUser = Depends(require_admin),
+                                 db=Depends(get_db)):
+    """Konto paper strategy='formula' - handluje portfelem aktywnych wzorów (rebalans 00:05 UTC)."""
+    settings = execution.FormulaAccountSettings.from_dict(body.settings)
+    unknown = set(body.settings) - set(settings.as_dict())
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"unknown settings: {sorted(unknown)}")
+    table = db.get_factory().get_trading_table()
+    try:
+        account = await table.create_account(body.name, "paper", body.starting_equity, "touch", settings.as_dict(),
+                                             {}, strategy="formula")
+    except Exception as e:
+        if "unique" in str(e).lower():
+            raise HTTPException(status_code=409, detail="account name already exists")
+        raise
+    await table.log_event(account["id"], "account_created", f"konto wzorów utworzone przez {_actor(current_user)}")
+    return account
+
+
+@router.get("/accounts")
+async def formula_accounts(service=Depends(get_execution)):
+    accounts = await service.accounts.formula_accounts(enabled_only=False)
+    return {"accounts": [await service.account_view(a["id"]) for a in accounts]}
+
+
+@router.get("/accounts/{account_id}")
+async def formula_account(account_id: int, service=Depends(get_execution)):
+    view = await service.account_view(account_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail="formula account not found")
+    return view
+
+
+@router.get("/accounts/{account_id}/rebalances")
+async def formula_account_rebalances(account_id: int, limit: int = Query(default=30, ge=1, le=500),
+                                     offset: int = Query(default=0, ge=0), service=Depends(get_execution)):
+    return {"rebalances": await service.history(account_id, limit, offset)}
+
+
+@router.get("/accounts/{account_id}/fills")
+async def formula_account_fills(account_id: int, limit: int = Query(default=100, ge=1, le=1000),
+                                offset: int = Query(default=0, ge=0), service=Depends(get_execution)):
+    return {"fills": await service.repo.fills(account_id, limit, offset)}
+
+
+@router.post("/rebalance", status_code=202)
+async def run_rebalance(current_user: AuthUser = Depends(require_admin)):
+    """Rebalans kont wzorów teraz (normalnie 00:05 UTC); drugi przebieg w tym samym slocie nic nie robi."""
+    return {"task_id": await asyncio.to_thread(_enqueue, "rebalance")}
+
+
+@router.post("/monitor", status_code=202)
+async def run_monitor(current_user: AuthUser = Depends(require_admin)):
+    """Monitor wzorów teraz (normalnie 00:30 UTC): dzienne IC, reguły emerytury, alerty."""
+    return {"task_id": await asyncio.to_thread(_enqueue, "monitor")}
+
+
+@router.get("/monitor/report")
+async def monitor_report(include_retired: bool = False, service=Depends(get_monitor)):
+    """Realne IC (paper / live) vs backtest DEV / VALIDATION / HOLDOUT per wzór."""
+    return await service.report(include_retired)
+
+
+@router.get("/formulas/{formula_id}/daily")
+async def formula_daily(formula_id: int, service=Depends(get_monitor)):
+    return {"formula_id": formula_id, "days": await service.daily(formula_id)}
 
 
 @router.post("/research/runs", status_code=202)
