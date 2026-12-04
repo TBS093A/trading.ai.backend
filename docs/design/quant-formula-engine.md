@@ -283,10 +283,12 @@ Dla każdej chwili rebalansu *t* (domyślnie 00:00 UTC):
 2. `w[t] = portfolio.weights(score[t])`: ta sama funkcja co na żywo (sekcja 10);
 3. stopa zwrotu portfela od otwarcia *t+1* do otwarcia następnego rebalansu (wejście **po** sygnale, nigdy
    na tej samej świecy). Wagi zależą wyłącznie od danych do *t*: to, czy świeca *t+1* istnieje, nie wpływa
-   na wybór kontraktów. Brak świecy wejścia = zlecenie niewykonane: noga ma zerowy wynik, ale koszt obrotu
-   zostaje naliczony (tak jak na żywo, gdzie decyzja zapada przed poznaniem następnej świecy);
-4. koszty: `fee_pct × |Δw|` (taker, domyślnie 0,05%) + `slippage_pct × |Δw|` + funding naliczany od pozycji
-   co 8h (long płaci dodatni funding, short go dostaje).
+   na wybór kontraktów. Brak świecy wejścia = zlecenie niewykonane: nowa pozycja się nie otwiera, a
+   dotychczasowa zostaje (po dryfie cen, wyceniana od ostatniego close) - tak jak na żywo, gdzie decyzja
+   zapada przed poznaniem następnej świecy;
+4. koszty: `(fee_pct + slippage_pct) × Σ|w_wykonane − w_po_dryfie|` (taker, domyślnie 0,05%) - obrót od
+   pozycji po dryfie cen, jak na koncie - + funding z prawdziwych rozliczeń w czasie trzymania (interwał
+   8 h / 4 h / 1 h z danych), od wykonanej ekspozycji (long płaci dodatni funding, short go dostaje).
 
 Brak SL/TP na poziomie pojedynczego aktywa. Ryzyko kontrolują wagi, limity i stop na poziomie portfela.
 
@@ -321,22 +323,28 @@ przyda się dopiero przy setkach.
 - `src/quant/portfolio/weights.py`: z-score → winsoryzacja ±3σ → demean → skala do `gross_leverage` → limit
   `max_weight` per strona. Mniej niż 5 kontraktów z sygnałem = brak pozycji.
 - `src/quant/research/backtest.py`: rebalans na zamknięciu świecy sygnału (`times[t] + 1h`), wejście po
-  `open[t+1]`, wyjście po `open[t+1+H]`; delisting w trakcie = ostatnie dostępne `close`. Funding sumowany ze
-  świec zamykających się o pełnej godzinie rozliczenia (co 8h). Wagi między rebalansami nie dryfują (obrót od
-  poprzednich wag docelowych). `ENGINE_VERSION` w każdej próbie i backteście (obecnie 4):
+  `open[t+1]`, wyjście po `open[t+1+H]`; delisting w trakcie = ostatnie dostępne `close`. Funding z pola
+  panelu `funding_settled` (stawka w świecy, w której nastąpiło rozliczenie) przez
+  `market_data.settlement_rates` - to samo źródło dla backtestu, paper i śledzenia modelu. Pozycje między
+  rebalansami dryfują z cenami, obrót liczony od nich. `ENGINE_VERSION` w każdej próbie i backteście
+  (obecnie 5):
   - 3: sygnał przez `portfolio.portfolio_signal` (normalizacja + neutralizacja), ten sam co na koncie;
   - 4: wybór kontraktów bez `open[t+1]`. Wcześniej kontrakt bez świecy w następnej godzinie wypadał z wag
     przed ich policzeniem, czyli decyzja w *t* „wiedziała”, czy *t+1* nastąpi. Teraz brak świecy wejścia
     = zlecenie niewykonane (wynik 0, koszt naliczony).
-- `BacktestResult.weights` (R×N): wagi, z którymi liczony jest każdy rebalans. Testy porównują je wprost
-  z wagami konta i między panelem oryginalnym a podmienionym po *t*.
+  - 5: okna metryk po chwili wyjścia (rebalans przecinający granicę okna nie należy do żadnego); obrót od
+    pozycji po dryfie; brak ceny wejścia nie otwiera pozycji, zostawia dotychczasową; funding z prawdziwych
+    rozliczeń od wykonanej ekspozycji.
+- `BacktestResult.weights` (R×N): wagi docelowe z chwili rebalansu. Testy porównują je wprost z wagami konta
+  i między panelem oryginalnym a podmienionym po *t*. `BacktestResult.held`: wagi wykonane (po zleceniach,
+  które nie przeszły) - od nich liczony jest wynik, obrót i funding.
 - Testy chroniące silnik:
   - `test_quant_formula.TestNoLookAhead`: 1000 losowych wzorów, podmiana danych po chwili t nie zmienia
     wyniku do t; test pada, gdy któryś operator albo zmienna DSL-a nie został w nim użyty;
   - `test_quant_lookahead`: brak look-ahead w całym potoku (ekspozycje na faktory, neutralizacja, wagi,
     wynik backtestu). Przyszłość po wierszu *k* zastępuje szum z ~20% brakujących świec i losowym
-    uniwersum; wagi i obrót każdego rebalansu z sygnałem do *k* włącznie (także w samym *k*) muszą być
-    identyczne. Do tego zgodność backtest - konto: wagi z `build_targets` = `BacktestResult.weights`
+    uniwersum; wagi docelowe każdego rebalansu z sygnałem do *k* włącznie (także w samym *k*) muszą być
+    identyczne, a wykonanie (obrót, wagi wykonane) - gdy cena wejścia *t+1* ≤ *k*. Do tego zgodność backtest - konto: wagi z `build_targets` = `BacktestResult.weights`
     (`atol=1e-15`) i odtwarzają wynik brutto rebalansu;
   - `test_quant_golden`: metryki baseline'ów na deterministycznym panelu (z późnym listingiem, delistingiem,
     dziurami i zmiennym fundingiem) vs snapshot `tests/unit/data/quant_golden.json`. Zmiana liczb bez
@@ -622,7 +630,7 @@ targets(t)  ──▶  bieżące pozycje (z trading_positions / z giełdy po rec
 
 - Kolejność „najpierw redukcje” zwalnia margin przed nowymi pozycjami.
 - Paper: wypełnienie po **otwarciu następnej świecy 1h** + `slippage_pct`, opłata `fee_pct` (funkcje z
-  `paper_exchange`), funding naliczany co 8h do equity.
+  `paper_exchange`), funding z prawdziwych rozliczeń (8 h / 4 h / 1 h) naliczany do equity.
 - Testnet / live: `BinanceFuturesExchange.place` z idempotentnym `client_order_id` =
   `q{account}-{rebalance_id}-{symbol}`, więc powtórzony task nie zdubluje zleceń. Przed rebalansem i po nim
   wykonywany jest `reconcile` (giełda wygrywa, rozbieżności idą do `trading_events`, jak teraz).
@@ -656,7 +664,7 @@ targets(t)  ──▶  bieżące pozycje (z trading_positions / z giełdy po rec
   `tp` jako NOT NULL i obsługuje sygnały setupów. Wspólne zostają: `trading_accounts` (`strategy`, migracja
   10), `trading_equity`, `trading_events`, kill switch. Silnik setupów pomija konta `formula`.
 - Cena wypełnienia paper = close ostatniej zamkniętej świecy (= open następnej) ± `slippage_pct`.
-  Funding: rozliczenia co 8h między poprzednim a bieżącym rebalansem, po stawkach z panelu.
+  Funding: rozliczenia z panelu (`settlement_rates`) między poprzednim a bieżącym rebalansem.
 - Gotówka konta jest liczona z pozycji (`starting_equity + Σ(realized − fees + funding)`), nie przyrostowo,
   więc wznowienie przerwanego przebiegu (status `planned` / `executing`) nic nie liczy podwójnie; zlecenia
   wznowionego przebiegu mają te same `client_order_id` i nie są składane drugi raz.

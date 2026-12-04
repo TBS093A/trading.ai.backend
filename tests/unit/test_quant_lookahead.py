@@ -77,13 +77,16 @@ class TestPipelineLookAhead(unittest.TestCase):
                     node = compile_formula(text).node
                     base = run_backtest(evaluate(node, self.panel), self.panel, settings, column)
                     alt = run_backtest(evaluate(node, other), other, settings, column)
-                    # decyzja (wagi, obrót) w każdym rebalansie z sygnałem do wiersza k włącznie - także t = k
+                    # decyzja (wagi docelowe) w każdym rebalansie z sygnałem do wiersza k włącznie - także t = k
                     signal_rows = np.searchsorted(self.panel.times, base.times) - 1
                     self.assertIn(k, signal_rows)          # cięcie w wierszu rebalansu: sprawdzamy też t = k
                     decided = signal_rows <= k
                     np.testing.assert_array_equal(base.weights[decided], alt.weights[decided],
                                                   err_msg=f"{text} weights k={k} {settings.risk.factors}")
-                    np.testing.assert_array_equal(base.turnover[decided], alt.turnover[decided])
+                    # wykonanie (pozycje po dryfie, obrót) dzieje się po open[t+1] - znane, gdy t+1 <= k
+                    executed = signal_rows < k
+                    np.testing.assert_array_equal(base.turnover[executed], alt.turnover[executed])
+                    np.testing.assert_array_equal(base.held[executed], alt.held[executed])
                     mask = known_by(base, self.panel.times, k, settings.rebalance_hours)
                     self.assertGreater(mask.sum(), 10)
                     np.testing.assert_array_equal(base.times[mask], alt.times[mask])

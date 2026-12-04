@@ -134,7 +134,7 @@ class ResearchService:
             trial = self._trial(c, verdict, generator, run_id, now_ms)
             trial_id = await self.repo.record_trial(trial)
             if c.metrics:
-                await self.repo.save_backtests(self._backtests(c, trial_id, now_ms))
+                await self.repo.save_backtests(self._backtests(c, trial_id, now_ms, self.settings.rebalance_hours))
             result = self._result(c, verdict, trial_id)
             if self.sink is not None and generator not in UNREGISTERED and c.compiled and verdict.stage != "dedupe":
                 await self.sink.record_verdict({**trial, "trial_id": trial_id, "family": c.family,
@@ -175,7 +175,7 @@ class ResearchService:
                 out[text] = {"error": str(e)}
                 continue
             metrics = period_metrics(result, ctx, compiled.fingerprint, compiled.complexity.warmup)
-            hold = result.between(periods.holdout.start, periods.holdout.end)
+            hold = result.between(periods.holdout.start, periods.holdout.end, H)
             metrics["holdout"] = {**core_metrics(hold, H), "start": periods.holdout.start,
                                   "end": periods.holdout.end}
             correlations = {a: score_correlation(score, s, rows) for a, s in active_scores.items() if a != text}
@@ -202,10 +202,10 @@ class ResearchService:
                 "sr_period": c.sr_period, "engine_version": ENGINE_VERSION}
 
     @staticmethod
-    def _backtests(c: Candidate, trial_id: int, now_ms: int) -> List[Dict[str, Any]]:
+    def _backtests(c: Candidate, trial_id: int, now_ms: int, hold_hours: int) -> List[Dict[str, Any]]:
         rows = []
         for period, metrics in c.metrics.items():
-            sub = c.result.between(metrics["start"], metrics["end"])
+            sub = c.result.between(metrics["start"], metrics["end"], hold_hours)
             rows.append({"formula_hash": c.compiled.fingerprint, "trial_id": trial_id, "period": period,
                          "start_time": metrics["start"], "end_time": metrics["end"], "metrics": metrics,
                          "equity": equity_curve(sub.times, sub.net), "engine_version": ENGINE_VERSION,
