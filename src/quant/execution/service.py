@@ -5,7 +5,7 @@ Dla każdego konta (Template Method - kroki stałe, miejsce wykonania wymienne p
 1. slot rebalansu (at = początek okresu rebalance_hours); przebieg już zakończony w tym slocie = pomijany,
    rozpoczęty (planned / executing) = wznawiany (client_order_id chroni przed podwójnym zleceniem);
 2. panel do ostatniej zamkniętej świecy: uniwersum w chwili `at` + kontrakty trzymane;
-3. funding za okres trzymania (rozliczenia co 8h od poprzedniego rebalansu) -> gotówka i pozycje;
+3. funding za okres trzymania (prawdziwe rozliczenia od poprzedniego rebalansu) -> gotówka i pozycje;
 4. score'y aktywnych wzorów w ostatniej świecy -> portfolio.build_targets (alpha z ICIR paper,
    neutralizacja faktorów z ustawienia konta `neutralize`, ekspozycje z risk.factor_exposures);
 5. guardy; 'halt' = rebalans 'skipped' / 'failed' + zdarzenie + alert w outboxie;
@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import numpy as np
 
 from ..formula import compile_formula, evaluate
+from ..market_data import settlement_rates
 from ..portfolio import build_targets, daily_returns, formula_alphas
 from ..risk import factor_exposures
 from .domain import FINAL_STATUSES, FormulaAccountSettings, Position
@@ -33,7 +34,6 @@ from .tracking import TRACKED_STATUSES, divergence, period_tracking, tracking_su
 logger = logging.getLogger(__name__)
 
 HOUR_MS = 3_600_000
-FUNDING_PERIOD_MS = 8 * HOUR_MS
 ALERT_REASONS = ("stale_data", "daily_loss", "turnover_spike")
 
 
@@ -291,18 +291,20 @@ class ExecutionService:
     @staticmethod
     def _funding(panel, positions: Dict[str, Position], since: Optional[int], until: int) -> Dict[str, float]:
         """Funding pozycji trzymanych od `since` do `until`: long płaci dodatnią stawkę, short ją dostaje.
-        Rozliczenie = świeca zamykająca się o pełnej godzinie co 8h (jak w backteście)."""
+        Rozliczenia = prawdziwe zdarzenia fundingu z danych (8 h / 4 h / 1 h zależnie od kontraktu, jak
+        w backteście)."""
         if since is None:
             return {}
         close_times = panel.times + HOUR_MS
-        rows = np.flatnonzero((close_times > since) & (close_times <= until) & (close_times % FUNDING_PERIOD_MS == 0))
+        settled = settlement_rates(panel)
+        rows = np.flatnonzero((close_times > since) & (close_times <= until))
         out = {}
         col = {s: j for j, s in enumerate(panel.symbols)}
         for sym, p in positions.items():
             j = col.get(sym)
             if j is None or abs(p.qty) <= 1e-12 or not len(rows):
                 continue
-            rates = np.nan_to_num(panel.fields["funding"][rows, j])
+            rates = settled[rows, j]
             marks = panel.fields["close"][rows, j]
             marks = np.where(np.isnan(marks), p.avg_price, marks)
             amount = float(-(p.qty * marks * rates).sum())

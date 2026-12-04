@@ -19,8 +19,9 @@ from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 
+from ..market_data import settlement_rates
+
 HOUR_MS = 3_600_000
-FUNDING_PERIOD_MS = 8 * HOUR_MS
 TRACKED_STATUSES = ("done", "partial")      # rebalans 'skipped' / 'failed' nie zbudował portfela z wag
 
 
@@ -49,7 +50,8 @@ def period_tracking(weights: Dict[str, float], panel: Any, prev_bar_time: Option
     t0 = int(rows[0])
     col = {s: j for j, s in enumerate(panel.symbols)}
     close_times = panel.times + HOUR_MS
-    settle = np.flatnonzero((close_times > prev_at) & (close_times <= at) & (close_times % FUNDING_PERIOD_MS == 0))
+    settle = np.flatnonzero((close_times > prev_at) & (close_times <= at))
+    rates = settlement_rates(panel)          # prawdziwe rozliczenia (8 h / 4 h / 1 h), 0 poza nimi
     price, funding, missing = 0.0, 0.0, []
     for sym, w in weights.items():
         j = col.get(sym)
@@ -60,7 +62,7 @@ def period_tracking(weights: Dict[str, float], panel: Any, prev_bar_time: Option
             continue
         price += w * (p1 / p0 - 1.0)
         if len(settle):
-            funding -= w * float(np.nansum(panel.fields["funding"][settle, j]))
+            funding -= w * float(rates[settle, j].sum())
     model = price + funding
     realized = equity_before / equity_after_prev - 1.0
     return {"prev_at": prev_at, "model": model, "model_price": price, "model_funding": funding,

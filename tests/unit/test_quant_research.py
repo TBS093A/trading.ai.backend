@@ -109,12 +109,84 @@ class TestBacktest(unittest.TestCase):
         self.assertGreater(ic_future, 0.95)
 
     def test_constant_signal_pays_costs_once(self):
+        """Ceny stoją, funding 0: stały sygnał handluje przy otwarciu, potem tylko raz dociąga wagi po tym,
+        jak koszt otwarcia zmniejszył kapitał (pozycje są większe względem niego)."""
+        p = synthetic_panel(days=60, funding=0.0)
+        for name in ("open", "high", "low", "close"):
+            p.fields[name][:] = 100.0
+        score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(p.times), 1))
+        settings = BacktestSettings(costs=CostModel(fee=0.001, slippage=0.0), risk=RiskSettings(factors=()))
+        r = run_backtest(score, p, settings)
+        self.assertAlmostEqual(r.turnover[0], 1.0, places=6)
+        self.assertAlmostEqual(r.cost[0], 0.001, places=9)
+        self.assertAlmostEqual(r.turnover[1], 1.0 / 0.999 - 1.0, places=9)
+        self.assertTrue(np.all(r.turnover[2:] < 2e-6))      # dalej już tylko koszt od kosztu (rząd 1e-6)
+
+    def test_missing_entry_keeps_position_and_opens_nothing(self):
+        p = synthetic_panel(days=60, funding=0.0)
+        score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(p.times), 1))
+        base = run_backtest(score, p, PLAIN)
+        rows = np.searchsorted(p.times, base.times) - 1
+        held_j = int(np.flatnonzero(base.held[0] > 0)[0])
+        open_ = p.fields["open"].copy()
+        open_[rows[0] + 1, held_j] = np.nan            # 1. rebalans: nie da się otworzyć pozycji
+        open_[rows[5] + 1, held_j] = np.nan            # 6. rebalans: nie da się zmienić pozycji
+        p2 = Panel(p.times, p.symbols, {**p.fields, "open": open_}, p.universe)
+        r = run_backtest(score, p2, PLAIN)
+        self.assertNotEqual(r.weights[0, held_j], 0.0)  # cel był, ale zlecenie nie przeszło
+        self.assertEqual(r.held[0, held_j], 0.0)
+        # 6. rebalans: zostaje pozycja po dryfie, wyceniona od ostatniego close; obrót bez tego kontraktu
+        i, close, H = 5, p.fields["close"], PLAIN.rebalance_hours
+        prev = rows[i - 1]
+        exit_prev = open_[prev + 1 + H].copy()
+        exit_prev[held_j] = close[rows[i], held_j]           # brak open wyjścia -> ostatnie close okresu
+        ret_prev = exit_prev / open_[prev + 1] - 1.0
+        drift = r.held[i - 1] * (1.0 + ret_prev) / (1.0 + r.net[i - 1])
+        self.assertAlmostEqual(r.held[i, held_j], drift[held_j], places=12)
+        others = np.arange(len(SYMBOLS)) != held_j
+        self.assertAlmostEqual(r.turnover[i], float(np.abs(r.held[i] - drift)[others].sum()), places=9)
+        own = r.held[i, held_j] * (open_[rows[i] + 1 + H, held_j] / close[rows[i], held_j] - 1.0)
+        traded = np.sum((r.held[i] * (open_[rows[i] + 1 + H] / open_[rows[i] + 1] - 1.0))[others])
+        self.assertAlmostEqual(r.gross[i], own + traded, places=12)
+
+    def test_funding_follows_real_settlements(self):
+        """Kontrakty rozliczane co 1 h, 4 h i 8 h: funding = waga wykonana x suma stawek z rozliczeń;
+        long płaci dodatnią stawkę, short ją dostaje."""
+        p = synthetic_panel(days=40, funding=0.0)
+        T = len(p.times)
+        hours = (p.times // HOUR_MS + 1) % 24                       # godzina zamknięcia świecy
+        settled = np.full((T, len(SYMBOLS)), np.nan)
+        period = {0: 1, 1: 4, 2: 8, 11: 1, 10: 4, 9: 8}             # shorty (dół rankingu) i longi (góra)
+        for j, every in period.items():
+            settled[hours % every == 0, j] = 0.0002
+        p2 = Panel(p.times, p.symbols, {**p.fields, "funding_settled": settled}, p.universe)
+        score = np.tile(np.arange(len(SYMBOLS), dtype=float), (T, 1))
+        r = run_backtest(score, p2, PLAIN)
+        per_day = np.zeros(len(SYMBOLS))
+        for j, every in period.items():
+            per_day[j] = 0.0002 * 24 / every
+        np.testing.assert_allclose(r.funding, -(r.held * per_day).sum(axis=1), rtol=1e-9, atol=1e-15)
+        self.assertTrue((r.held[:, 11] > 0).all() and (r.held[:, 0] < 0).all())   # long i short w teście
+        # pierwszy rebalans (bez dryfu): wkład longa co 1 h ujemny, shorta co 1 h dodatni
+        self.assertAlmostEqual(-r.held[0, 11] * per_day[11] - r.held[0, 0] * per_day[0], 0.0, places=12)
+
+    def test_turnover_is_measured_from_drifted_positions(self):
+        """Stały sygnał przy ruchomych cenach: obrót = dociągnięcie pozycji po dryfie do wag docelowych."""
         score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(self.panel.times), 1))
         settings = BacktestSettings(costs=CostModel(fee=0.001, slippage=0.0), risk=RiskSettings(factors=()))
         r = run_backtest(score, self.panel, settings)
         self.assertAlmostEqual(r.turnover[0], 1.0, places=6)
-        self.assertTrue(np.allclose(r.turnover[1:], 0.0))
-        self.assertAlmostEqual(r.cost[0], 0.001, places=9)
+        H = settings.rebalance_hours
+        rows = np.searchsorted(self.panel.times, r.times) - 1
+        open_ = self.panel.fields["open"]
+        for i in range(1, len(r.times)):
+            prev, t = rows[i - 1], rows[i]
+            ret = open_[prev + 1 + H] / open_[prev + 1] - 1.0
+            drift = r.held[i - 1] * (1.0 + ret) / (1.0 + r.net[i - 1])
+            self.assertAlmostEqual(r.turnover[i], float(np.abs(r.held[i] - drift).sum()), places=9)
+            self.assertEqual(t, prev + H)
+        self.assertTrue((r.turnover[1:] > 0).all())
+        self.assertTrue((r.turnover[1:] < r.turnover[0]).all())
 
     def test_funding_long_pays_short_receives(self):
         """Funding dodatni i jednakowy: portfel neutralny (suma wag 0) płaci tyle, ile dostaje."""

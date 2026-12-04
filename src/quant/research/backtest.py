@@ -3,16 +3,20 @@ Backtest przekrojowy (sekcja 6 projektu) - czyste funkcje na numpy.
 
 Dla każdej chwili rebalansu (świeca t zamyka się o rebalance_hour UTC, co rebalance_hours godzin):
 1. score[t] -> neutralizacja względem faktorów ryzyka (portfolio.neutralize, ekspozycje z risk; domyślnie
-   beta do BTC) -> wagi (portfolio.target_weights) tylko dla kontraktów, które mają cenę wejścia;
+   beta do BTC) -> wagi docelowe (portfolio.target_weights), tylko z danych do świecy t;
    IC i spread liczone są ze score'u po neutralizacji - sito ocenia alfę, a nie ukryty zakład na rynek;
 2. wejście po open[t+1] (nigdy na świecy sygnału), wyjście po open[t+1+H] = wejście następnego rebalansu;
-3. koszty: (fee + slippage) * sum |w - w_poprzednie|; funding z rozliczeń w czasie trzymania
-   (long płaci dodatni funding, short go dostaje): pnl_i = w_i * (r_i - funding_i).
+3. wykonanie od rzeczywistych pozycji: pozycje z poprzedniego okresu dryfują z cenami (waga_i * (1 + r_i) /
+   (1 + wynik portfela)), obrót = sum |w_wykonane - w_po_dryfie|, koszt = (fee + slippage) * obrót - jak
+   na koncie, które liczy zlecenia od pozycji, a nie od poprzednich wag docelowych;
+4. kontrakt bez ceny wejścia (luka, delisting): zlecenie niewykonane - nowa pozycja się nie otwiera (zero
+   wyniku, fundingu i kosztu), a dotychczasowa zostaje z ekspozycją po dryfie i wyceną od ostatniej ceny;
+5. funding z prawdziwych rozliczeń w czasie trzymania (market_data.settlement_rates: zdarzenia 8 h / 4 h /
+   1 h z danych), od wykonanej ekspozycji; long płaci dodatni funding, short go dostaje.
 
-Kontrakt bez ceny wyjścia (delisting w trakcie) zamyka się po ostatnim dostępnym close. Wagi nie dryfują
-między rebalansami (obrót liczony od poprzednich wag docelowych) - uproszczenie, koszt ~ drugiego rzędu.
-Funding sumowany ze świec, których zamknięcie wypada o pełnej godzinie rozliczenia (co 8h) - kontrakty
-z rozliczeniem co 1-4h mają ten koszt zaniżony.
+Kontrakt bez ceny wyjścia (delisting w trakcie) zamyka się po ostatnim dostępnym close. W trakcie okresu
+ekspozycja do fundingu = waga z chwili wejścia (bez dryfu wewnątrz doby). result.weights = wagi docelowe
+z chwili rebalansu (tylko dane do świecy sygnału), result.held = wagi wykonane.
 """
 
 from dataclasses import dataclass, field
@@ -20,6 +24,7 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
+from ..market_data import settlement_rates
 from ..portfolio import WeightSettings, portfolio_signal, target_weights
 from ..risk import ExposureCache, RiskSettings
 
@@ -29,9 +34,11 @@ from ..risk import ExposureCache, RiskSettings
 # 3: sygnał przez portfolio_signal (z-score z winsoryzacją, potem neutralizacja) - jak na koncie;
 #    wcześniej backtest neutralizował surowy score i przy wartościach odstających wagi różniły się od konta.
 # 4: wybór kontraktów bez open[t+1] (świeca po sygnale); brak świecy wejścia = zlecenie niewykonane.
-ENGINE_VERSION = 4
+# 5: okna metryk po chwili wyjścia (rebalans przecinający granicę nie należy do żadnego okna); obrót i koszt
+#    od pozycji po dryfie cen; brak ceny wejścia nie otwiera pozycji (zero fundingu), zostawia dotychczasową;
+#    funding z prawdziwych rozliczeń (interwał z danych) od wykonanej ekspozycji.
+ENGINE_VERSION = 5
 HOUR_MS = 3_600_000
-FUNDING_PERIOD_MS = 8 * HOUR_MS
 DECAY_HORIZONS = (4, 24, 72, 168)
 
 
@@ -70,6 +77,7 @@ class BacktestResult:
     decay: Dict[int, np.ndarray] = field(default_factory=dict)   # horyzont (h) -> rank IC per rebalans
     regime: Optional[np.ndarray] = None                            # up | down | side (trend BTC) per rebalans
     weights: Optional[np.ndarray] = None                           # [R, N] wagi docelowe ustalone w chwili rebalansu
+    held: Optional[np.ndarray] = None                              # [R, N] wagi wykonane (po niewykonanych zleceniach)
 
     def select(self, mask: np.ndarray) -> "BacktestResult":
         return BacktestResult(
@@ -79,6 +87,7 @@ class BacktestResult:
             decay={h: v[mask] for h, v in self.decay.items()},
             regime=None if self.regime is None else self.regime[mask],
             weights=None if self.weights is None else self.weights[mask],
+            held=None if self.held is None else self.held[mask],
         )
 
     def between(self, start: int, end: int, hold_hours: int) -> "BacktestResult":
@@ -139,6 +148,17 @@ def _exit_prices(open_: np.ndarray, close: np.ndarray, entry_row: int, exit_row:
     return exit_price
 
 
+def _last_price(close: np.ndarray, t: int) -> np.ndarray:
+    """Ostatnie dostępne close do świecy t włącznie (wycena pozycji, której nie da się dziś handlować)."""
+    window = close[:t + 1]
+    valid = ~np.isnan(window)
+    has = valid.any(axis=0)
+    last_row = window.shape[0] - 1 - np.argmax(valid[::-1], axis=0)
+    out = np.full(close.shape[1], np.nan)
+    out[has] = window[last_row[has], np.flatnonzero(has)]
+    return out
+
+
 def _rank_ic(score: np.ndarray, ret: np.ndarray) -> float:
     ok = ~np.isnan(score) & ~np.isnan(ret)
     return correlation(rankdata(score[ok]), rankdata(ret[ok])) if ok.sum() >= 3 else np.nan
@@ -153,7 +173,7 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
         exposures = ExposureCache(inputs, settings.risk)
     times = np.asarray(inputs.times)
     open_, close = inputs.fields["open"], inputs.fields["close"]
-    funding = np.nan_to_num(inputs.fields["funding"])
+    rates = settlement_rates(inputs)                 # stawka przy zamknięciu świecy t, 0 bez rozliczenia
     universe = np.asarray(inputs.universe, dtype=bool)
     H = settings.rebalance_hours
     rows = [t for t in rebalance_rows(times, settings) if t + 1 + H < len(times)]
@@ -161,28 +181,40 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
     out = {k: [] for k in ("times", "gross", "funding", "cost", "net", "turnover", "ic", "rank_ic", "spread",
                            "coverage")}
     decay = {h: [] for h in DECAY_HORIZONS}
-    btc, held_weights = [], []
-    previous = np.zeros(score.shape[1])
-    settle = (times + HOUR_MS) % FUNDING_PERIOD_MS == 0
+    btc, target_rows, held_rows = [], [], []
+    N = score.shape[1]
+    drifted = np.zeros(N)                            # pozycje z poprzedniego okresu po dryfie cen
 
     for t in rows:
         entry_row, exit_row = t + 1, t + 1 + H
-        # Wagi tylko z danych do świecy t włącznie - jak na koncie. Kontrakt bez świecy wejścia (luka,
-        # delisting) to zlecenie niewykonane: zwrot 0, a obrót i koszt liczone (ostrożnie, na niekorzyść).
+        # Wagi docelowe tylko z danych do świecy t włącznie - jak na koncie.
         s = portfolio_signal([score[t]], [1.0], exposures.at(t) if exposures.enabled else None)
         weights = target_weights(s, settings.weights)
         entry = open_[entry_row]
         entry = np.where(entry > 0, entry, np.nan)
-        ret = _exit_prices(open_, close, entry_row, exit_row) / entry - 1.0     # surowa (NaN) - do IC
-        held = slice(entry_row, exit_row)
-        fund = (funding[held] * settle[held][:, None]).sum(axis=0)
+        exit_price = _exit_prices(open_, close, entry_row, exit_row)
+        ret = exit_price / entry - 1.0                                     # surowa (NaN) - do IC
 
-        gross = float(np.sum(weights * np.nan_to_num(ret)))
-        fund_pnl = float(-np.sum(weights * fund))
-        turnover = float(np.abs(weights - previous).sum())
+        # Wykonanie: bez ceny wejścia zlecenie nie przechodzi - zostaje dotychczasowa pozycja (po dryfie),
+        # wyceniana od ostatniej znanej ceny; nowa pozycja się nie otwiera.
+        tradable = ~np.isnan(entry)
+        held = np.where(tradable, weights, drifted)
+        mark = np.where(tradable, entry, _last_price(close, t))
+        held_ret = np.nan_to_num(exit_price / mark - 1.0)
+        held = np.where(np.isnan(mark) & ~tradable, 0.0, held)          # nigdy nie wycenione - brak pozycji
+        fund = rates[entry_row:exit_row].sum(axis=0)                     # rozliczenia w czasie trzymania
+
+        gross = float(np.sum(held * held_ret))
+        fund_pnl = float(-np.sum(held * fund))
+        turnover = float(np.abs(held - drifted).sum())
         cost = turnover * settings.costs.per_turnover
-        previous = weights
-        held_weights.append(weights)
+        growth = 1.0 + gross + fund_pnl - cost
+        drifted = held * (1.0 + held_ret) / growth if growth > 0 else np.zeros(N)
+        # Brak jakiejkolwiek ceny przez cały okres = kontrakt zniknął (delisting): giełda rozlicza go po
+        # ostatniej cenie, więc nie przechodzi dalej jako wieczna pozycja i nie generuje obrotu.
+        drifted[np.isnan(exit_price) & ~tradable] = 0.0
+        target_rows.append(weights)
+        held_rows.append(held)
 
         out["times"].append(times[t] + HOUR_MS)
         out["gross"].append(gross)
@@ -206,9 +238,11 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
 
     arrays = {k: np.asarray(v, dtype=float) for k, v in out.items()}
     arrays["times"] = np.asarray(out["times"], dtype=np.int64)
-    weights_matrix = np.vstack(held_weights) if held_weights else np.zeros((0, score.shape[1]))
+    empty = np.zeros((0, score.shape[1]))
     return BacktestResult(**arrays, decay={h: np.asarray(v, dtype=float) for h, v in decay.items()},
-                          regime=market_regimes(np.asarray(btc, dtype=float)), weights=weights_matrix)
+                          regime=market_regimes(np.asarray(btc, dtype=float)),
+                          weights=np.vstack(target_rows) if target_rows else empty,
+                          held=np.vstack(held_rows) if held_rows else empty)
 
 
 def market_regimes(btc_close: np.ndarray, window: int = 30, slope: int = 7) -> np.ndarray:

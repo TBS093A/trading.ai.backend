@@ -20,8 +20,9 @@ from fastapi.testclient import TestClient
 from src import controller_rest_domain_quant as quant_api
 from src.auth import require_admin, require_auth
 from src.quant.market_data import (HOUR_MS, Bar, Contract, FundingRate, MarketDataError, MarketDataService,
-                                   MarketDataSettings, RateLimited, UniverseMember, build_panel,
-                                   last_closed_open_time)
+                                   MarketDataSettings, Panel, RateLimited, UniverseMember, build_panel,
+                                   last_closed_open_time, settlement_rates)
+from src.quant.market_data.panel import funding_events
 from src.api.exchanges.binance_futures import BinanceFuturesClient
 from src.quant.market_data.adapters.binance_fapi import BinanceFapiClient
 from src.quant.market_data.universe import (month_start, next_month_start, select_members, snapshot_times,
@@ -441,6 +442,20 @@ class TestPanel(unittest.TestCase):
         self.assertEqual(f[self.row(ms(2026, 2, 1, 6)), 0], 0.01)      # świeca 06-07: stara stawka
         self.assertEqual(f[self.row(ms(2026, 2, 1, 7)), 0], 0.02)      # zamknięcie 08:00 = rozliczenie
         self.assertTrue(np.all(np.isnan(f[:, 1])))                     # BBB bez fundingu
+
+    def test_settlements_are_real_events(self):
+        """funding_settled: stawka tylko w świecy, w której nastąpiło rozliczenie - dowolny interwał."""
+        times = self.panel().times
+        events = [FundingRate("AAA", ms(2026, 2, 1, 4), 0.003),        # interwał 4 h
+                  FundingRate("BBB", ms(2026, 2, 1, 1), 0.001),        # interwał 1 h
+                  FundingRate("BBB", ms(2026, 2, 1, 2), -0.002)]
+        settled = funding_events(times, ("AAA", "BBB"), events)
+        self.assertEqual(settled[self.row(ms(2026, 2, 1, 3)), 0], 0.003)   # świeca 03-04 zamyka się o 04:00
+        self.assertEqual(settled[self.row(ms(2026, 2, 1, 0)), 1], 0.001)
+        self.assertEqual(settled[self.row(ms(2026, 2, 1, 1)), 1], -0.002)
+        self.assertEqual(int((~np.isnan(settled)).sum()), 3)
+        rates = settlement_rates(Panel(times, ("AAA", "BBB"), {"funding_settled": settled}, self.panel().universe))
+        self.assertAlmostEqual(float(rates.sum()), 0.002)                 # 0 poza rozliczeniami
 
     def test_universe_mask_switches_at_snapshot(self):
         u = self.panel().universe
