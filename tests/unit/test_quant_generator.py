@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 from src.quant.generator import (BudgetExceeded, BudgetGuard, GeneratorError, GeneratorService, GeneratorSettings,
                                  LLMResult, PromptContextBuilder, market_summary, parse_proposals, proposal_schema)
-from src.quant.generator.adapters.anthropic_client import FALLBACK_BETA, AnthropicStructuredClient
-from src.quant.generator.adapters.openai_client import OpenAIStructuredClient
+from src.api.llms.anthropic import FALLBACK_BETA, AnthropicAPI
+from src.api.llms.openai import OpenaiAPI
+from src.quant.generator.adapters.llm import StructuredLLM
 from src.quant.registry import Formula, RegistryService, RegistrySettings
 from tests.unit.test_quant_registry import MemoryRegistryRepo
 from tests.unit.test_quant_research import FakePanels, MemoryResearchRepo, synthetic_panel
@@ -105,6 +106,16 @@ class TestBudgetGuard(unittest.TestCase):
             GeneratorSettings.from_env({"QUANT_LLM_PROVIDER": "other"})
 
 
+def openai_llm(client) -> StructuredLLM:
+    """Adapter generatora nad OpenaiAPI z src/api z atrapą SDK."""
+    return StructuredLLM(OpenaiAPI(None, client=client), "openai", "gpt-4o", (2.5, 10.0), 4000)
+
+
+def anthropic_llm(client) -> StructuredLLM:
+    return StructuredLLM(AnthropicAPI(client=client), "anthropic", "claude-opus-5-5", (4.0, 20.0), 16000,
+                         effort="medium")
+
+
 def _async(value):
     async def fn(**kwargs):
         fn.kwargs = kwargs
@@ -120,8 +131,8 @@ class TestAdapters(unittest.TestCase):
                 refusal=None, content=json.dumps({"proposals": []})))])
         create = _async(response)
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        result = run(OpenAIStructuredClient(None, "gpt-4o", (2.5, 10.0), 4000, client=client)
-                     .complete_structured("sys", "prompt", {"type": "object"}, "formula_proposals"))
+        result = run(openai_llm(client).complete_structured("sys", "prompt", {"type": "object"},
+                                                            "formula_proposals"))
         self.assertEqual(result.data, {"proposals": []})
         self.assertAlmostEqual(result.cost_usd, 3.5)
         self.assertTrue(create.kwargs["response_format"]["json_schema"]["strict"])
@@ -132,8 +143,7 @@ class TestAdapters(unittest.TestCase):
                                                             message=SimpleNamespace(refusal="no", content=None))])
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_async(response))))
         with self.assertRaises(GeneratorError) as e:
-            run(OpenAIStructuredClient(None, "gpt-4o", (2.5, 10.0), 4000, client=client)
-                .complete_structured("s", "p", {}, "n"))
+            run(openai_llm(client).complete_structured("s", "p", {}, "n"))
         self.assertEqual(e.exception.usage.input_tokens, 10)
 
     def anthropic_response(self, stop_reason="end_turn", model="claude-opus-5-5"):
@@ -147,8 +157,8 @@ class TestAdapters(unittest.TestCase):
     def test_anthropic_structured_output_and_fallbacks(self):
         create = _async(self.anthropic_response())
         client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
-        result = run(AnthropicStructuredClient(None, "claude-opus-5-5", (4.0, 20.0), 16000, client=client)
-                     .complete_structured("sys", "prompt", {"type": "object"}, "formula_proposals"))
+        result = run(anthropic_llm(client).complete_structured("sys", "prompt", {"type": "object"},
+                                                               "formula_proposals"))
         self.assertEqual(result.data, {"proposals": []})
         self.assertAlmostEqual(result.cost_usd, 6.0)
         self.assertEqual(create.kwargs["output_config"]["format"]["type"], "json_schema")
@@ -160,15 +170,32 @@ class TestAdapters(unittest.TestCase):
         client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(
             create=_async(self.anthropic_response(stop_reason="refusal")))))
         with self.assertRaises(GeneratorError) as e:
-            run(AnthropicStructuredClient(None, "claude-opus-5-5", (4.0, 20.0), 16000, client=client)
-                .complete_structured("s", "p", {}, "n"))
+            run(anthropic_llm(client).complete_structured("s", "p", {}, "n"))
         self.assertIn("cyber", str(e.exception))
         # odpowiedział model zastępczy -> koszt wg jego cennika
         client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(
             create=_async(self.anthropic_response(model="claude-sonnet-5-5")))))
-        result = run(AnthropicStructuredClient(None, "claude-opus-5-5", (4.0, 20.0), 16000, client=client)
-                     .complete_structured("s", "p", {}, "n"))
+        result = run(anthropic_llm(client).complete_structured("s", "p", {}, "n"))
         self.assertAlmostEqual(result.cost_usd, 3.0)
+        self.assertEqual(result.model, "claude-sonnet-5-5")
+
+    def test_openai_price_override_is_kept(self):
+        response = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=1_000_000, completion_tokens=0),
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(refusal=None, content="{}"))])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_async(response))))
+        llm = StructuredLLM(OpenaiAPI(None, client=client), "openai", "gpt-4o", (1.0, 1.0), 4000)
+        self.assertAlmostEqual(run(llm.complete_structured("s", "p", {}, "n")).cost_usd, 1.0)
+
+    def test_invalid_json_and_truncation(self):
+        for finish, content, expected in (("stop", "not json", "not valid JSON"), ("length", "{", "truncated")):
+            response = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+                                       choices=[SimpleNamespace(finish_reason=finish, message=SimpleNamespace(
+                                           refusal=None, content=content))])
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_async(response))))
+            with self.assertRaises(GeneratorError) as e:
+                run(openai_llm(client).complete_structured("s", "p", {}, "n"))
+            self.assertIn(expected, str(e.exception))
 
 
 class GeneratorRepo(MemoryResearchRepo):

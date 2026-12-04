@@ -9,7 +9,7 @@ i generatora losowego zapisuje research.
 import json
 from typing import Any, Dict, List, Optional, Sequence
 
-from ....db.postgresql.tables.abstract_table import AbstractTable
+from .abstract_table import AbstractTable
 
 TRIAL_COLUMNS = ("generation_run_id", "generator", "formula", "formula_hash", "canonical", "hypothesis", "at",
                  "outcome", "stage", "reject_reason", "sr_period", "engine_version")

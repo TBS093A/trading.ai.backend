@@ -138,8 +138,9 @@ bounded context z własnymi tabelami.
 
 | Istniejący element | Jak go używamy |
 |--------------------|----------------|
-| `KlinesSource` / `harmonic_scan.fetch_klines_range` | tylko jako wzorzec stronicowania; `market_data` ma własnego klienta fapi (futures, nie spot) i własną tabelę świec |
-| `src/trading/binance_futures.py` | `BinanceFuturesExchange.place/position/rules` do rebalansu na testnecie |
+| `KlinesSource` / `harmonic_scan.fetch_klines_range` | tylko jako wzorzec stronicowania; `market_data` ma własną tabelę świec |
+| `src/api/exchanges/binance_futures.py` | wspólny klient REST /fapi (`ApiFabric`): podpisany dla zleceń, publiczny (`BinanceFuturesClient.public`) dla danych rynkowych `market_data` |
+| `src/trading/binance_futures.py` | `BinanceFuturesExchange.place/position/rules` do rebalansu na testnecie (nad klientem z `src/api`) |
 | `src/trading/paper_exchange.py` | `fee`, `pnl`, reguły poślizgu dla rebalansu paper |
 | `src/trading/risk.py` | `RiskSettings` rozszerzone o pola portfelowe (sekcja 10), ta sama walidacja i opisy pól |
 | tabele `trading_accounts/orders/positions/events`, equity snapshots | konto z `strategy = 'formula'`; ten sam dziennik zdarzeń i kill switch |
@@ -439,12 +440,16 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
 
 ### Implementacja (F3)
 
-- Dostawca: **oba adaptery, domyślnie OpenAI** (`QUANT_LLM_PROVIDER=openai|anthropic`, decyzja 2026-12-04).
-  `OpenAIStructuredClient`: Chat Completions z `response_format` `json_schema` (strict), domyślnie `gpt-4o`.
-  `AnthropicStructuredClient`: Messages API z `output_config.format` (`json_schema`) i `effort: medium`,
-  domyślnie `claude-opus-5-5`; wymuszony `tool_choice` zwraca 400 na nowych modelach, więc structured output
-  idzie przez `output_config`. Server-side fallback przy odmowie (`fallbacks: "default"`), koszt liczony wg
-  modelu, który odpowiedział. Paczka `anthropic==2.17.0` w `tox.ini`, SDK ładowane leniwie w adapterze.
+- Dostawca: **oba, domyślnie OpenAI** (`QUANT_LLM_PROVIDER=openai|anthropic`, decyzja 2026-12-04).
+  Klienci są wspólni dla projektu i tworzeni przez `ApiFabric`: `OpenaiAPI.complete_structured`
+  (`src/api/llms/openai.py`, Chat Completions z `response_format` `json_schema` strict, domyślnie `gpt-4o`)
+  i `AnthropicAPI.complete_structured` (`src/api/llms/anthropic.py`, Messages API z `output_config.format`
+  i `effort: medium`, domyślnie `claude-opus-5-5`; wymuszony `tool_choice` zwraca 400 na nowych modelach,
+  więc structured output idzie przez `output_config`; server-side fallback przy odmowie,
+  `fallbacks: "default"`). Oba zwracają `StructuredCompletion` (dane, model, który odpowiedział, usage, błąd).
+  Port `LLMClient` generatora implementuje jeden adapter `StructuredLLM` (`generator/adapters/llm.py`):
+  koszt wg cennika modelu, który odpowiedział, i `GeneratorError` z usage przy odmowie / obcięciu / złym JSON-ie.
+  Paczka `anthropic==2.17.0` w `tox.ini`, SDK ładowane leniwie w `AnthropicAPI`.
 - `BudgetGuard` sprawdza koszt dzisiejszych przebiegów (`quant_generation_runs.cost_usd`) przed wywołaniem.
   Koszt zapisuje się także, gdy odpowiedź jest nieużywalna (odmowa, obcięcie, zły JSON).
 - `PromptContextBuilder`: spec DSL-a, aktywne wzory (hash, rodzina, DEV), ostatnie 30 prób LLM-a z powodem
@@ -896,12 +901,19 @@ src/quant/<moduł>/
     ports.py         # Protocol-y zależności (repozytoria, klienci zewnętrzni)
     service.py       # przypadki użycia (orkiestracja, I/O)
     <logika>.py      # czyste funkcje / klasy bez I/O
-    adapters/        # implementacje portów: tabele Postgres, klient Binance, klient LLM
+    adapters/        # cienkie adaptery portów (anti-corruption layer) nad klientami z src/api
 ```
 
-**Tabele w module, nie w `src/db/postgresql/tables/`.** Klasy `Quant*Table` leżą w `quant/<moduł>/adapters/`
-i są rejestrowane w `DatabasePostgreSQLFactory` (jak pozostałe, więc `init_db()`, migracje i janitor działają
-bez zmian). Przy wydzielaniu serwisu tabele wychodzą razem z modułem.
+**Tabele centralnie, jak reszta projektu.** Klasy `Quant*Table(AbstractTable)` leżą w
+`src/db/postgresql/tables/quant_<moduł>_table.py`, są eksportowane z `tables/__init__.py` i dostępne przez
+`DatabasePostgreSQLFactory.get_quant_<moduł>_table()`. Moduł quant zna tylko swój port (Protocol), a
+`wiring.py` wstrzykuje tabelę z fabryki. Tabele importują typy domenowe z `src.quant.<moduł>.domain`
+(kierunek zależności db → domena; `src/quant` nie importuje `src/db`).
+
+**Klienci zewnętrzni w `src/api`, nie w modułach.** Jeden klient na zewnętrzne API: LLM
+(`src/api/llms/openai.py`, `src/api/llms/anthropic.py`) i Binance USDⓈ-M futures
+(`src/api/exchanges/binance_futures.py`), tworzeni przez `ApiFabric`. Adaptery w `quant/<moduł>/adapters/`
+tylko tłumaczą odpowiedzi klienta na typy domenowe modułu (`LLMResult`, `Bar`, `Contract`).
 
 **Granice egzekwowane w CI**: `import-linter` z kontraktami „`quant.formula` nie importuje nic z `src`”,
 „moduły `quant.*` importują się nawzajem tylko przez fasady”, „tylko `quant.execution` importuje

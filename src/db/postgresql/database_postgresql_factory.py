@@ -1,11 +1,6 @@
 import re
 from typing import Dict, List, Type
 from .tables import *
-from ...quant.execution.adapters.tables import QuantExecutionTable
-from ...quant.market_data.adapters.tables import QuantMarketDataTable
-from ...quant.monitor.adapters.tables import QuantMonitorTable
-from ...quant.registry.adapters.tables import QuantRegistryTable
-from ...quant.research.adapters.tables import QuantResearchTable
 import asyncpg
 import logging
 
@@ -60,7 +55,6 @@ class DatabasePostgreSQLFactory:
         'harmonic_strength_models': HarmonicStrengthModelsTable,
         'harmonic_variant_reports': HarmonicVariantReportsTable,
         'trading_accounts': TradingTable,
-        # Moduły quant trzymają klasy tabel u siebie (src/quant/<moduł>/adapters/tables.py).
         'quant_contracts': QuantMarketDataTable,
         'quant_trials': QuantResearchTable,
         'quant_formulas': QuantRegistryTable,

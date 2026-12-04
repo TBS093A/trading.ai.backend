@@ -19,6 +19,11 @@ from .harmonic_setup_alerts_table import HarmonicSetupAlertSettingsTable, Harmon
 from .harmonic_strength_models_table import HarmonicStrengthModelsTable
 from .harmonic_variant_reports_table import HarmonicVariantReportsTable
 from .trading_table import TradingTable
+from .quant_market_data_table import QuantMarketDataTable
+from .quant_research_table import QuantResearchTable
+from .quant_registry_table import QuantRegistryTable
+from .quant_execution_table import QuantExecutionTable
+from .quant_monitor_table import QuantMonitorTable
 
 __all__ = [
     'AbstractTable',
@@ -43,4 +48,9 @@ __all__ = [
     'HarmonicStrengthModelsTable',
     'HarmonicVariantReportsTable',
     'TradingTable',
+    'QuantMarketDataTable',
+    'QuantResearchTable',
+    'QuantRegistryTable',
+    'QuantExecutionTable',
+    'QuantMonitorTable',
 ] 

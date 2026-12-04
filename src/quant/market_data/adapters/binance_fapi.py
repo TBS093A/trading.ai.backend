@@ -1,58 +1,31 @@
 """
 Adapter publicznych danych Binance USDT-M Futures (/fapi) - anti-corruption layer: listy list i stringi
-z Binance zamieniane są tu na Contract / Bar / FundingRate. Poza tym plikiem nikt nie zna formatu Binance.
+z Binance zamieniane są tu na Contract / Bar / FundingRate. Poza tym plikiem nikt w quant nie zna formatu Binance.
 
-Bez kluczy API (tylko endpointy publiczne). Transport HTTP wstrzykiwany - w testach atrapa, bez sieci.
-Celowo nie korzysta z src/trading/binance_futures.py: market_data nie zależy od modułu wykonawczego.
+HTTP, transport i błędy giełdy daje wspólny klient src/api/exchanges/binance_futures.py (tryb publiczny,
+bez kluczy API); tu tylko mapowanie odpowiedzi na typy domenowe i BinanceError -> RateLimited / MarketDataError.
 """
 
-import asyncio
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from typing import Any, Dict, List, Optional
 
+from ....api.exchanges.binance_futures import BinanceError, BinanceFuturesClient
 from ..domain import Bar, Contract, FundingRate, MarketDataError, RateLimited
 
-Transport = Callable[[str], Awaitable[Tuple[int, Any]]]
-
-RATE_LIMIT_STATUSES = {418, 429}
 MAX_KLINES_LIMIT = 1000        # waga 5 (1500 kosztuje 10 za 50% więcej danych)
 MAX_FUNDING_LIMIT = 1000
 
 
-def requests_transport(timeout: float = 15.0) -> Transport:
-    """GET przez requests w wątku (requests jest już w zależnościach)."""
-    import requests
-
-    session = requests.Session()
-
-    def call(url: str) -> Tuple[int, Any]:
-        response = session.get(url, timeout=timeout)
-        try:
-            body = response.json()
-        except ValueError:
-            body = {"code": None, "msg": response.text[:200]}
-        return response.status_code, body
-
-    async def transport(url: str) -> Tuple[int, Any]:
-        return await asyncio.to_thread(call, url)
-
-    return transport
-
-
 class BinanceFapiClient:
-    def __init__(self, base_url: str, transport: Optional[Transport] = None):
-        self.base_url = base_url.rstrip("/")
-        self.transport = transport or requests_transport()
+    def __init__(self, client: BinanceFuturesClient):
+        self.client = client
 
     async def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
-        status, body = await self.transport(f"{self.base_url}{path}" + (f"?{query}" if query else ""))
-        if status in RATE_LIMIT_STATUSES:
-            raise RateLimited(f"Binance {path}: HTTP {status}")
-        if status >= 400 or (isinstance(body, dict) and isinstance(body.get("code"), int) and body["code"] < 0):
-            msg = str(body.get("msg") if isinstance(body, dict) else body)[:300]
-            raise MarketDataError(f"Binance {path}: HTTP {status}: {msg}")
-        return body
+        try:
+            return await self.client.get(path, params)
+        except BinanceError as e:
+            if e.rate_limited:
+                raise RateLimited(f"Binance {path}: HTTP {e.status}") from e
+            raise MarketDataError(f"Binance {path}: HTTP {e.status}: {e.msg}") from e
 
     async def perpetual_contracts(self, quote: str) -> List[Contract]:
         body = await self._get("/fapi/v1/exchangeInfo")

@@ -1,6 +1,7 @@
 from .comunication import TelegramAPI
-from .llms import OpenaiAPI
+from .llms import AnthropicAPI, OpenaiAPI
 from .exchanges import BinanceAPI, MexcAPI, KucoinAPI, YahooFinanceAPI
+from .exchanges import binance_futures
 from .news_services import CryptoPanicService, GNewsService, CoinDeskService
 from .storage import MinIOStorage, LocalStorage
 from typing import List
@@ -21,11 +22,25 @@ class ApiFabric:
         return OpenaiAPI(
             **self.config.openai_config
         )
-    
+
+    def get_anthropic_api(self):
+        return AnthropicAPI(
+            **self.config.anthropic_config
+        )
+
     def get_binance_api(self):
         return BinanceAPI(
             **self.config.binance_config
         )
+
+    def get_binance_futures_api(self, exchange: str = "binance_futures_testnet", transport=None):
+        """Podpisany klient USDⓈ-M Futures; klucz trade-only ze zmiennych z binance_futures.CREDENTIAL_ENV."""
+        return binance_futures.client_from_env(exchange, transport)
+
+    def get_binance_futures_public_api(self, base_url: str = binance_futures.BASE_URLS["binance_futures"],
+                                       transport=None):
+        """Klient USDⓈ-M Futures tylko do publicznych danych rynkowych (bez kluczy)."""
+        return binance_futures.BinanceFuturesClient.public(base_url, transport)
 
     def get_mexc_api(self):
         return MexcAPI(

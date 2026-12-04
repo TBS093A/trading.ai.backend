@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from ....db.postgresql.tables.abstract_table import AbstractTable
+from .abstract_table import AbstractTable
 
 
 class QuantMonitorTable(AbstractTable):

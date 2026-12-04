@@ -9,8 +9,8 @@ sl, tp NOT NULL). Konto, kapitał i dziennik są wspólne z kontami setupów: tr
 import json
 from typing import Any, Dict, List, Optional, Sequence
 
-from ....db.postgresql.tables.abstract_table import AbstractTable
-from ..domain import Fill, Position
+from ....quant.execution.domain import Fill, Position
+from .abstract_table import AbstractTable
 
 JSON_COLUMNS = ("plan_json", "summary_json", "weights_json", "formulas_json", "meta_json")
 
