@@ -41,6 +41,7 @@ class FakeBinance:
         self.fail_next = {}        # (method, path) -> wyjątek sieci (zlecenie mimo to przyjęte, gdy accept=True)
         self.reject_next = {}      # (method, path) -> (code, msg)
         self.clock_skew_once = False
+        self.stale_post_avg = False  # POST /order of a MARKET order answers avgPrice "0" although filled
 
     # ─────────── HTTP ───────────
 
@@ -108,6 +109,8 @@ class FakeBinance:
         self.orders[cid] = o
         if p["type"] == "MARKET":
             self._execute(o, self.price)
+            if self.stale_post_avg:                 # real Binance (testnet 2026-12): FILLED but avgPrice "0"
+                return 200, {**o, "avgPrice": "0"}
         return 200, dict(o)
 
     def get_fapi_v1_order(self, p):
@@ -279,6 +282,23 @@ class TestClient_(unittest.TestCase):
         self.assertIn("minQty", rules.check(Decimal("0"), Decimal("100")))
         self.assertIsNone(rules.check(Decimal("1"), Decimal("100")))
         self.assertEqual(bf.futures_symbol("btc/usdt"), "BTCUSDT")
+
+    def test_market_fill_price_when_post_answers_avg_price_zero(self):
+        # Seen on the testnet: the POST response of a filled MARKET order has avgPrice "0".
+        fake = FakeBinance(price=150.0)
+        fake.stale_post_avg = True
+        ex = bf.BinanceFuturesExchange(bf.BinanceFuturesClient(KEY, SECRET, "https://x", transport=fake))
+        rules = asyncio.run(ex.rules("BTC/USDT"))
+        row = {"symbol": "BTC/USDT", "side": "buy", "order_type": "market", "qty": 1.0, "purpose": "entry",
+               "client_order_id": "m-1"}
+        state = asyncio.run(ex.place(row, rules))
+        self.assertEqual((state.status, state.filled_qty, state.avg_price), ("filled", 1.0, 150.0))
+        self.assertEqual([c[1] for c in fake.calls[-2:]], ["/fapi/v1/order", "/fapi/v1/order"])   # POST, then GET
+
+    def test_avg_price_falls_back_to_cum_quote(self):
+        body = {"clientOrderId": "c", "orderId": 1, "status": "FILLED", "executedQty": "0.002", "avgPrice": "0",
+                "cumQuote": "96.469", "updateTime": 1}
+        self.assertAlmostEqual(bf.BinanceFuturesExchange._order_state(body).avg_price, 48234.5)
 
 
 # ─────────────────────────── przepływ konta ───────────────────────────
