@@ -6,6 +6,9 @@
 #                 GitHub notifies) when the thresholds let noise through or miss a clear signal.
 #   research    - baselines + seeded random formulas through the production sieve on real history
 #                 (time-varying universe, HOLDOUT never loaded). Report only, never fails on results.
+#   review      - Claude reads both reports (and the last closed review with its comments) and opens an
+#                 issue labelled quant-review. Skipped while such an issue is open, when the reports did
+#                 not change since the last review, or without the ANTHROPIC_API_KEY secret.
 #
 # Dependencies come from tox (env quant-nightly = the unit-tests deps), so the reports run the same
 # code paths as production. Archives are cached between runs (a closed month never changes).
@@ -28,6 +31,10 @@ on:
         description: "calibration: synthetic markets"
         type: number
         default: 4
+      force_review:
+        description: "review: run the LLM even if the reports did not change (an open review still blocks it)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -95,3 +102,77 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: quant-research, path: quant-research/, if-no-files-found: ignore }
+
+  review:
+    name: LLM review -> issue
+    needs: [calibration, research]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      LABEL: quant-review
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/cache@v4
+        with:
+          path: .tox
+          key: tox-nightly-${{ runner.os }}-py313-${{ hashFiles('tox.ini') }}
+      - uses: actions/download-artifact@v4
+        continue-on-error: true            # a failed job may have left no report - the review says so
+        with: { pattern: quant-*, path: . }
+      # Gate: no secret -> skip; an open review issue -> skip (the team has not processed it yet);
+      # reports identical to the last review (fingerprint in its body) -> skip unless force_review.
+      - name: gate
+        id: gate
+        env:
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          FORCE: ${{ inputs.force_review || false }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::LLM review skipped: $1"
+            echo "LLM review skipped: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          [ "$HAS_KEY" = "true" ] || skip "no ANTHROPIC_API_KEY secret"
+          gh label create "$LABEL" --repo "$REPO" --color 5319e7 \
+            --description "LLM review of the nightly quant reports" --force > /dev/null
+          open=$(gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 1 --json number -q '.[0].number // empty')
+          [ -z "$open" ] || skip "review #$open is still open - close it to get the next one"
+          pip install --quiet tox
+          tox -q -e quant-nightly -- src.quant.review fingerprint --out quant-review
+          fp=$(cat quant-review/fingerprint.txt)
+          last=$(gh issue list --repo "$REPO" --label "$LABEL" --state closed --limit 1 --json number -q '.[0].number // empty')
+          if [ -n "$last" ]; then
+            # body + comments of the team only (anyone can comment on a public repo - not prompt material)
+            gh issue view "$last" --repo "$REPO" --json title,body,comments -q '
+              "# " + .title + "\n\n" + .body + "\n\n## Komentarze zespołu\n" +
+              ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER"
+                                     or .authorAssociation == "COLLABORATOR")
+                | "- " + .author.login + ": " + .body] | join("\n"))' > quant-review/previous.md
+            if [ "$FORCE" != "true" ] && grep -q "quant-review fingerprint=$fp" quant-review/previous.md; then
+              skip "reports unchanged since review #$last"
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: review and open the issue
+        if: steps.gate.outputs.skip == 'false'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          tox -q -e quant-nightly -- src.quant.review issue --out quant-review \
+            --previous quant-review/previous.md --run-url "$RUN_URL"
+          url=$(gh issue create --repo "$REPO" --label "$LABEL" \
+            --title "Quant nightly $(date -u +%F): $(cat quant-review/title.txt)" --body-file quant-review/body.md)
+          echo "Review: $url" | tee -a "$GITHUB_STEP_SUMMARY"
