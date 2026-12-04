@@ -127,12 +127,16 @@ class TestStateMachine(unittest.TestCase):
         with self.assertRaises(TransitionError):
             check_transition(formula(RETIRED), PAPER, NOW, s)
 
-    def test_live_needs_30_days_of_paper(self):
+    def test_live_needs_60_days_of_paper(self):
         s = RegistrySettings()
         with self.assertRaises(TransitionError) as e:
-            check_transition(formula(PAPER, NOW - 10 * DAY_MS), LIVE, NOW, s)
-        self.assertIn("30", str(e.exception))
-        check_transition(formula(PAPER, NOW - 31 * DAY_MS), LIVE, NOW, s)
+            check_transition(formula(PAPER, NOW - 40 * DAY_MS), LIVE, NOW, s)
+        self.assertIn("60", str(e.exception))
+        check_transition(formula(PAPER, NOW - 61 * DAY_MS), LIVE, NOW, s)
+
+    def test_min_paper_days_from_env(self):
+        self.assertEqual(RegistrySettings.from_env({"QUANT_MIN_PAPER_DAYS": "45"}).min_paper_days, 45)
+        self.assertEqual(RegistrySettings.from_env({}).min_paper_days, 60)
 
 
 class TestSlotPolicy(unittest.TestCase):
@@ -253,12 +257,12 @@ class TestPromotion(unittest.TestCase):
         run(s.promote(NOW + 2 * DAY_MS))
         with self.assertRaises(TransitionError):
             run(s.promote_live(1, "admin:x", NOW + 5 * DAY_MS))     # za krótko na paper
-        f = run(s.promote_live(1, "admin:x", NOW + 40 * DAY_MS))
+        f = run(s.promote_live(1, "admin:x", NOW + 70 * DAY_MS))
         self.assertEqual(f.status, LIVE)
         with self.assertRaises(RegistryError) as e:
-            run(s.promote_live(2, "admin:x", NOW + 40 * DAY_MS))     # jedyny slot live zajęty
+            run(s.promote_live(2, "admin:x", NOW + 70 * DAY_MS))     # jedyny slot live zajęty
         self.assertIn("live slots", str(e.exception))
-        run(s.retire(1, "admin:x", "drawdown", NOW + 41 * DAY_MS))
+        run(s.retire(1, "admin:x", "drawdown", NOW + 71 * DAY_MS))
         self.assertEqual(run(s.repo.get(1)).status, RETIRED)
         self.assertEqual(s.repo.events_[-1]["actor"], "admin:x")
         with self.assertRaises(LookupError):

@@ -25,6 +25,7 @@ class MonitorSettings:
     max_corr: float = 0.85
     corr_window_days: int = 30
     icir_min_days: int = 10            # ICIR dla wag portfela (execution) od tylu dni paper
+    suggest_repeat_days: int = 7       # formula.retire_suggested dla tego samego wzoru najwyżej raz na tydzień
 
 
 def _clean(values: Sequence[Optional[float]]) -> np.ndarray:

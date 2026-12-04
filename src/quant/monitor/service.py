@@ -111,14 +111,20 @@ class MonitorService:
                 except Exception as e:
                     logger.error(f"Quant monitor: emerytura #{fid} nie powiodła się: {e}")
             elif f.status == LIVE:
-                suggested.append({"id": fid, "reason": reason})
-                if self.outbox is not None:
+                alert = self.outbox is not None and await self._suggestion_due(fid, now_ms)
+                suggested.append({"id": fid, "reason": reason, "alerted": alert})
+                if alert:
                     await self.outbox.publish("formula.retire_suggested", {
                         "formula_id": fid, "formula_hash": f.formula_hash, "formula": f.formula,
                         "reason": reason}, now_ms)
         logger.info(f"Quant monitor: {len(actives)} wzorów, emerytura {len(retired)}, sugestie {len(suggested)}")
         return {"formulas": len(actives), "days_updated": updated, "retired": retired, "suggested": suggested,
                 "correlations": {f"{a}-{b}": _f(c) for (a, b), c in correlations.items()}}
+
+    async def _suggestion_due(self, formula_id: int, now_ms: int) -> bool:
+        """Sugestia emerytury live przypomina się co suggest_repeat_days, a nie przy każdym przebiegu."""
+        last = await self.outbox.last_topic_at("formula.retire_suggested", formula_id)
+        return last is None or now_ms - last >= self.settings.suggest_repeat_days * DAY_MS
 
     # ─────────── port AlphaSource (execution) ───────────
 

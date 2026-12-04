@@ -239,6 +239,10 @@ class MemoryOutbox:
     async def outbox_pending(self, limit=100):
         return [e for e in self.events if not e.get("published_at")][:limit]
 
+    async def last_topic_at(self, topic, formula_id):
+        ats = [e["at"] for e in self.events if e["topic"] == topic and e["payload_json"].get("formula_id") == formula_id]
+        return max(ats) if ats else None
+
     async def outbox_mark_published(self, ids, at):
         for e in self.events:
             if e["id"] in ids:
@@ -488,6 +492,15 @@ class TestMonitorService(unittest.TestCase):
         self.assertEqual([s["id"] for s in out["suggested"]], [3])
         self.assertEqual(self.outbox.events[-1]["topic"], "formula.retire_suggested")
 
+    def test_live_retire_suggestion_repeats_weekly_not_daily(self):
+        topic = "formula.retire_suggested"
+        run(self.monitor.run(NOW))
+        out = run(self.monitor.run(NOW + DAY_MS))
+        self.assertEqual(out["suggested"][0]["alerted"], False)
+        self.assertEqual(sum(e["topic"] == topic for e in self.outbox.events), 1)
+        run(self.monitor.run(NOW + 7 * DAY_MS))
+        self.assertEqual(sum(e["topic"] == topic for e in self.outbox.events), 2)
+
     def test_icirs_and_report(self):
         run(self.monitor.run(NOW))
         icirs = run(self.monitor.icirs([1, 2]))
@@ -517,15 +530,27 @@ class TestAlerts(unittest.TestCase):
         waiting = run(AlertDispatcher(outbox, None, ["a@x"]).dispatch(START))
         self.assertEqual((waiting["sent"], waiting["configured"]), (0, False))
         sent = []
-        out = run(AlertDispatcher(outbox, lambda to, s, b: sent.append((to, s, b)), ["a@x", "b@x"]).dispatch(START))
+        dispatcher = AlertDispatcher(outbox, lambda to, s, b, h: sent.append((to, s, b, h)), ["a@x", "b@x"],
+                                     app_url="https://app.example")
+        out = run(dispatcher.dispatch(START))
         self.assertEqual(out["sent"], 2)
         self.assertIn("formula retired", sent[0][1])
         self.assertIn("coverage=0.5", sent[0][2])
+        self.assertIn("<!DOCTYPE html>", sent[0][3])
+        self.assertIn("https://app.example", sent[0][3])
         self.assertEqual(run(outbox.outbox_pending()), [])
 
-    def test_render_subject(self):
-        mail = render([{"id": 1, "topic": "rebalance.failed", "at": START, "payload_json": {"account_id": 2}}])
+    def test_render_subject_and_html(self):
+        mail = render([
+            {"id": 1, "topic": "rebalance.failed", "at": START, "payload_json": {"account_id": 2, "error": "<b>x</b>"}},
+            {"id": 2, "topic": "formula.retire_suggested", "at": START,
+             "payload_json": {"formula_id": 7, "formula": "rank(trades)", "reason": "ic t=-1.4"}},
+        ])
         self.assertIn("rebalance failed", mail["subject"])
+        self.assertIn("Wzór #7", mail["html"])
+        self.assertIn("rank(trades)", mail["html"])
+        self.assertIn("&lt;b&gt;x&lt;/b&gt;", mail["html"])      # autoescape: payload nie wstrzyknie HTML-a
+        self.assertNotIn("<b>x</b>", mail["html"])
 
 
 if __name__ == "__main__":

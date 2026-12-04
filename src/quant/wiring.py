@@ -108,14 +108,16 @@ def alert_dispatcher(db) -> AlertDispatcher:
     from .. import harmonic_alerts
     from ..config import config
     smtp = harmonic_alerts.SmtpSettings.from_config(config)
-    send = None if smtp is None else (lambda to, subject, body: harmonic_alerts.send_email(smtp, to, subject, body))
-    return AlertDispatcher(db.get_factory().get_quant_registry_table(), send, recipients_from_env())
+    send = None if smtp is None else (
+        lambda to, subject, body, html=None: harmonic_alerts.send_email(smtp, to, subject, body, html))
+    return AlertDispatcher(db.get_factory().get_quant_registry_table(), send, recipients_from_env(),
+                           harmonic_alerts.app_url_from_config(config))
 
 
 def _alpha_research(db, settings: Optional[ResearchSettings] = None):
     factory = db.get_factory()
     registry = RegistryService(repo=factory.get_quant_registry_table(), research=None,
-                               settings=RegistrySettings())
+                               settings=RegistrySettings.from_env())
     research = ResearchService(
         panels=market_data_service(db),
         repo=factory.get_quant_research_table(),

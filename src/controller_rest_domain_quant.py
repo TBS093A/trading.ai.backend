@@ -188,7 +188,8 @@ async def formula_details(formula_id: int, service=Depends(get_registry), resear
     f = await service.repo.get(formula_id)
     if f is None:
         raise HTTPException(status_code=404, detail="formula not found")
-    return {**f.as_dict(), "backtests": await research.repo.backtests(f.formula_hash)}
+    return {**f.as_dict(), "backtests": await research.repo.backtests(f.formula_hash),
+            "min_paper_days": service.settings.min_paper_days}
 
 
 @router.get("/formulas/{formula_id}/trace")

@@ -345,14 +345,14 @@ To najważniejsza sekcja: tu ten typ systemów zwykle się wykłada.
 ```
  ──────────────────────────────────────────────────────────────────────────────▶ czas
  │◀────────── DEV (selekcja) ──────────▶│◀── VALIDATION ──▶│◀── HOLDOUT ──▶│ dziś
-                                         T-180d             T-60d
+                                         T-210d             T-90d
 ```
 
-- **DEV**: wszystko do *T−180 dni*. Na tym LLM dostaje informację zwrotną (metryki), na tym się iteruje.
-- **VALIDATION**: *T−180d … T−60d*. Kandydat musi przejść progi także tutaj. LLM widzi tylko „przeszedł /
-  nie przeszedł”, **nigdy liczb**, żeby nie dopasowywał się do tego okresu.
-- **HOLDOUT**: ostatnie 60 dni. Sprawdzane tylko przy promocji do `paper`, raz na wzór. Wynik trafia do
-  rejestru, ale nie do promptu.
+- **DEV**: wszystko do *T−210 dni*. Na tym LLM dostaje informację zwrotną (metryki), na tym się iteruje.
+- **VALIDATION**: *T−210d … T−90d* (`QUANT_VALIDATION_DAYS=120`). Kandydat musi przejść progi także tutaj.
+  LLM widzi tylko „przeszedł / nie przeszedł”, **nigdy liczb**, żeby nie dopasowywał się do tego okresu.
+- **HOLDOUT**: ostatnie 90 dni (`QUANT_HOLDOUT_DAYS`, sekcja 19). Sprawdzane tylko przy promocji do
+  `paper`, raz na wzór. Wynik trafia do rejestru, ale nie do promptu.
 - Okna przesuwają się z czasem (walk-forward). Holdout zawsze jest „świeży”.
 
 ### Wiedza LLM-a o przeszłości
@@ -362,7 +362,7 @@ niej nieświadomie dopasowywać. Dlatego:
 
 - Konfiguracja trzyma `LLM_KNOWLEDGE_CUTOFF` per model. **Tylko wyniki po tej dacie** liczą się do decyzji
   o promocji. Okres sprzed niej to tylko sanity check.
-- Ostatecznym testem jest **paper trading na żywo** (min. 30 dni), którego żaden model nie mógł widzieć.
+- Ostatecznym testem jest **paper trading na żywo** (min. 60 dni przed live), którego żaden model nie mógł widzieć.
 - Prompt nie zawiera nazw symboli ani dat. Wzory działają na anonimowym panelu.
 
 ### Korekta za wielokrotne testowanie
@@ -380,7 +380,7 @@ niej nieświadomie dopasowywać. Dlatego:
 | `candidate → backtested` | parsuje się, `coverage > 0,8`, `turnover < 0,6`, nie duplikat (`formula_hash`) |
 | `backtested → validated` | DEV: `rank_ic_mean > 0,02`, `icir > 0,1` (per okres rebalansu, ≈ 1,9 rocznie), `sharpe_net > 1,0`; VALIDATION: `sharpe_net > 0,5` i ten sam znak IC; `max_corr_active < 0,7` |
 | `validated → paper` | HOLDOUT: `sharpe_net > 0`; `deflated_sharpe > 0,95`; wolny slot **albo** lepszy od najsłabszego aktywnego o ≥ 0,3 Sharpe'a |
-| `paper → live` | ≥ 30 dni paper; realny IC na żywo > 0 i w 1σ od backtestu; **ręczna akceptacja admina** |
+| `paper → live` | ≥ 60 dni paper (`QUANT_MIN_PAPER_DAYS`); realny IC na żywo > 0 i w 1σ od backtestu; **ręczna akceptacja admina** |
 
 ### Baseline'y (bez nich nie wiadomo, czy LLM coś daje)
 
@@ -455,7 +455,7 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
 - Grupa kontrolna: po każdym przebiegu LLM-a tyle samo wzorów losowych (seed = dzień) przez to samo sito;
   porównanie w `GET /quant/trials/stats` (`generators.llm` vs `generators.random`).
 - `LLM_KNOWLEDGE_CUTOFF` per model w `params_json` przebiegu (`QUANT_LLM_KNOWLEDGE_CUTOFF` nadpisuje).
-  HOLDOUT (ostatnie 60 dni) leży po dacie odcięcia obu domyślnych modeli.
+  HOLDOUT (ostatnie 90 dni) leży po dacie odcięcia obu domyślnych modeli.
 - Cron `_run_quant_generate` (01:00 UTC) jest dodany **wyłączony**: włącza się w panelu cron po ustawieniu
   klucza i budżetu. Sekret `ANTHROPIC_API_KEY` w k8s / Jenkinsie trzeba dodać przed przełączeniem na Anthropic.
 
@@ -464,7 +464,7 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
 ## 9. Rejestr i cykl życia wzoru
 
 ```
-           parse ok           progi DEV+VAL          HOLDOUT, DSR, slot         30 dni + admin
+           parse ok           progi DEV+VAL          HOLDOUT, DSR, slot         60 dni + admin
  proposed ─────────▶ backtested ─────────▶ validated ──────────────▶ paper ──────────────▶ live
     │                    │                     │                       │                     │
     ▼                    ▼                     ▼                       ▼                     ▼
@@ -495,7 +495,7 @@ błędna jest zapisywana jako próba z `status = 'rejected_parse'`, nie znika.
   wartość bezwzględna) → inaczej czeka; slot albo podmiana najsłabszego. **Jedna promocja na przebieg**, żeby
   korelacja następnego kandydata liczyła się już z nowym aktywnym. `max_corr_active` przeniesione z
   `backtested → validated` do promocji, bo zależy od aktualnego zestawu aktywnych.
-- `paper → live` tylko ręcznie (admin): guard 30 dni na paper i wolny slot live. Porównanie z wynikami
+- `paper → live` tylko ręcznie (admin): guard 60 dni na paper (`QUANT_MIN_PAPER_DAYS`) i wolny slot live. Porównanie z wynikami
   na żywo (IC live w 1σ od backtestu) dochodzi z modułem `monitor`.
 - Outbox: `formula.promoted` (→ paper, → live) i `formula.retired`. Wysyłkę (e-mail) robi `monitor` (F4);
   `execution` nie potrzebuje zdarzeń - aktywne wzory czyta z rejestru przy każdym rebalansie.
@@ -659,13 +659,15 @@ Alerty: istniejący mechanizm e-mail (`harmonic_alerts`, szablony HTML) dostaje 
 - Reguły (`rules.py`): rank IC z 30 dni (min. 20) < 0 i t < −1; drawdown z 20 dni > 3σ·√20, gdzie σ to
   dzienna zmienność wyniku wzoru sprzed paper (min. 30 dni); korelacja score'ów > 0,85 → odpada niższy
   `score`. Paper → `retired` przez `RegistryService.retire` (aktor `monitor`), live → alert
-  `formula.retire_suggested` (bez zmiany statusu; powtarza się codziennie, dopóki warunek trwa).
+  `formula.retire_suggested` (bez zmiany statusu; przypomnienie najwyżej raz na 7 dni na wzór,
+  `MonitorSettings.suggest_repeat_days`, dopóki warunek trwa).
 - `MonitorService.icirs` jest portem `AlphaSource` dla execution: `α_k` ∝ ICIR z ostatnich 30 dni paper
   (min. 10 dni, inaczej równe wagi).
 - Raport celu F4: `GET /quant/monitor/report` - per wzór realne rank IC / IC / ICIR / Sharpe / drawdown
   obok DEV / VALIDATION / HOLDOUT z rejestru i `real_vs_dev_rank_ic`.
 - Alerty: `AlertDispatcher` czyta `quant_outbox` (zdarzenia rejestru + execution + monitor), wysyła jeden
-  mail zbiorczy (tekst, nie szablon HTML setupów) na adresy z `QUANT_ALERT_EMAILS` przez `SMTP_*` i oznacza
+  mail zbiorczy (tekst + HTML z `src/templates/email/quant_alerts.html`, motyw i loader jak alerty setupów,
+  przycisk do `FRONTEND_URL`) na adresy z `QUANT_ALERT_EMAILS` przez `SMTP_*` i oznacza
   zdarzenia jako opublikowane. Bez SMTP albo adresów zdarzenia czekają. Wywoływany na końcu tasków
   rebalansu i monitora.
 
@@ -825,10 +827,10 @@ Każda faza to osobny PR (lub kilka) z testami. Fazy F0–F2 nie dotykają pieni
 | **F1 DSL** | `quant/formula`: parser, walidator, kanonizacja, ewaluator, `GET /quant/dsl`, `POST /quant/formulas/validate` | test braku look-ahead zielony dla 1000 losowych wzorów |
 | **F2 Research** | backtester, metryki, protokół okien, deflated Sharpe, księga prób, 15 wzorów ręcznych, generator losowy | raport baseline'ów: które klasyczne wzory w ogóle przechodzą sito na tych danych |
 | **F3 Rejestr + LLM** | `quant/registry`, `quant/generator`, cykl dzienny, koszty, API wzorów | 2 tygodnie pracy dziennej; porównanie LLM vs random w `GET /quant/trials/stats` |
-| **F4 Paper** | `quant/portfolio`, `quant/execution` (paper), konta `strategy = 'formula'`, monitor, alerty | 30 dni paper; realne IC vs backtest w raporcie |
+| **F4 Paper** | `quant/portfolio`, `quant/execution` (paper), konta `strategy = 'formula'`, monitor, alerty | 60 dni paper; realne IC vs backtest w raporcie |
 | **F5 Testnet** | rebalans na Binance Futures testnet, reconcile, bezpieczniki | 30 dni testnetu bez rozbieżności nierozwiązanych przez reconcile |
 | **F6 Frontend** | widoki wzorów, genealogii, rebalansów, porównanie generatorów | - |
-| **F7 Podział** | wydzielenie `quant-formula` (pakiet) i `market-data` (serwis) | - |
+| ~~**F7 Podział**~~ | wydzielenie `quant-formula` (pakiet) i `market-data` (serwis) - **odłożone** 2026-12-04: jeden deployment i jeden zespół, więc podział dałby koszt (drugi serwis, transfer panelu przez sieć, wersjonowanie DSL) bez zysku. Granice modułów (porty, `wiring.py`) zostają, więc da się to zrobić później (sekcja 16) | - |
 
 Decyzja „czy iść dalej” po **F2** (czy na tych danych da się w ogóle znaleźć coś, co przechodzi sito)
 i po **F3** (czy LLM jest lepszy od losowego generatora). Obie odpowiedzi mogą być negatywne i to też
@@ -839,16 +841,28 @@ Ograniczenie 600 zmienionych linii na PR wymusza podział na mniejsze kroki.
 
 ---
 
-## 19. Otwarte decyzje
+## 19. Decyzje (rozstrzygnięte 2026-12-04)
 
-1. **Rynek i uniwersum**: tylko krypto perpy (domyślnie) czy także akcje / ETF-y z Yahoo? Mieszanie
-   rynków z różnymi godzinami handlu komplikuje panel; proponuję zacząć od samego krypto.
-2. **Częstotliwość rebalansu**: 24h (domyślnie) czy 4h? 4h daje więcej danych do oceny, ale ~6× wyższe koszty.
-3. **Long/short neutralny czy long-only**: neutralny jest odporniejszy na bessę; long-only prostszy
-   i bez fundingu po stronie short.
-4. ~~**Dostawca LLM**~~: rozstrzygnięte 2026-12-04 - oba adaptery, domyślnie OpenAI (sekcja 8, F3).
-5. **Holdout 60 dni i paper 30 dni**: kompromis między szybkością a wiarygodnością. Krótsze okresy
-   to więcej fałszywych alarmów.
+1. **Rynek i uniwersum: tylko krypto perpy (Binance USDT-M).** Rynek 24/7 daje jednolity panel bez
+   kalendarzy sesji, jedna giełda to te same koszty, funding i łatwy short. Akcje / ETF-y miałyby inne
+   godziny, koszty i dane; jeśli kiedyś, to jako **osobne uniwersum z własnym sitem**, nigdy w jednym panelu.
+2. **Rebalans: co 24h.** Sygnały przekrojowe z barów 1h i dziennym horyzontem prognozy wygasają wolno;
+   4h to ~6× większy obrót, a przy ~0,07% kosztu na stronę (fee + poślizg) koszty zjadają typowy IC 0,02-0,05.
+   Krótszy rebalans ma sens tylko dla wzoru, który pokaże szybki zanik IC (IC przy opóźnieniu 4h vs 24h) -
+   wtedy jako osobne ustawienie konta (`rebalance_hours`), nie zmiana globalna.
+3. **Portfel: long/short neutralny dolarowo (demean, suma wag ≈ 0).** Wynik wzoru to ranking względny,
+   a IC mierzy właśnie ranking; long-only zamieniłby go w ekspozycję na kierunek BTC i wymieszał alfę z betą.
+   Znany kompromis: altcoiny mają betę > 1 do BTC, więc portfel neutralny dolarowo może mieć resztkową betę.
+   Neutralizacja bety (krok 3 w sekcji 10) to następne ulepszenie, jeśli raport pokaże korelację wyniku z BTC.
+4. **Dostawca LLM**: oba adaptery, domyślnie OpenAI (sekcja 8, F3).
+5. **HOLDOUT 90 dni (było 60), paper → live po 60 dniach (było 30).** Przy dziennym rebalansie to 90 i 60
+   obserwacji. Błąd standardowy rocznego Sharpe'a z *n* dni to ≈ √(365/n): 2,5 dla 60 dni, 2,0 dla 90 - już
+   i tak szeroko, a 60 dni HOLDOUT przepuszczało wzory „Sharpe > 0” prawie losowo. Dzienny rank IC ma odchylenie
+   ~0,15-0,2, więc dla IC 0,03 t-stat z 30 dni to ~0,9, a z 60 dni ~1,3: 30 dni nie odróżnia wzoru od szumu przed
+   wejściem prawdziwymi pieniędzmi. Paper nic nie kosztuje, więc dłuższe czekanie przed live jest tanie.
+   VALIDATION zostaje 120 dni (T−210d … T−90d), DEV traci 30 dni z ~3 lat. Wartości z env:
+   `QUANT_HOLDOUT_DAYS`, `QUANT_VALIDATION_DAYS`, `QUANT_MIN_PAPER_DAYS`. Reguły emerytury monitora
+   (okno 30 dni, t < −1) zostają: one tylko wyłapują psucie się wzoru, a nie potwierdzają go.
 
 ---
 

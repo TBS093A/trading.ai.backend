@@ -203,6 +203,13 @@ class QuantRegistryTable(AbstractTable):
             await conn.execute("INSERT INTO quant_outbox (at, topic, payload_json) VALUES ($1, $2, $3::jsonb)",
                                at, topic, _json(payload))
 
+    async def last_topic_at(self, topic: str, formula_id: int) -> Optional[int]:
+        """Kiedy ostatnio wysłano `topic` dla wzoru (deduplikacja przypomnień monitora)."""
+        rows = await self._fetch(
+            "SELECT max(at) AS at FROM quant_outbox WHERE topic = $1 AND payload_json->>'formula_id' = $2",
+            topic, str(formula_id))
+        return int(rows[0]["at"]) if rows and rows[0]["at"] is not None else None
+
     async def outbox_mark_published(self, ids: Sequence[int], at: int) -> None:
         if not ids:
             return
