@@ -3,6 +3,7 @@ config-env.yml
 .tox/
 .temp_pkg/
 __pycache__/
+.cache/
 local_storage/
 
 venv/
