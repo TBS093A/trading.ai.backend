@@ -129,14 +129,17 @@ def _rank_ic(score: np.ndarray, ret: np.ndarray) -> float:
 
 
 def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = BacktestSettings(),
-                 market_column: Optional[int] = None) -> BacktestResult:
+                 market_column: Optional[int] = None, *, start_time: Optional[int] = None) -> BacktestResult:
     """score [T, N] (NaN poza uniwersum) na panelu inputs (times, fields open/close/funding, universe)."""
     times = np.asarray(inputs.times)
     open_, close = inputs.fields["open"], inputs.fields["close"]
     funding = np.nan_to_num(inputs.fields["funding"])
     universe = np.asarray(inputs.universe, dtype=bool)
     H = settings.rebalance_hours
-    rows = [t for t in rebalance_rows(times, settings) if t + 1 + H < len(times)]
+    rows = rebalance_rows(times, settings)
+    rows = rows[rows + 1 + H < len(times)]
+    if start_time is not None:
+        rows = rows[times[rows] + HOUR_MS >= start_time]
 
     out = {k: [] for k in ("times", "gross", "funding", "cost", "net", "turnover", "ic", "rank_ic", "spread",
                            "coverage")}
