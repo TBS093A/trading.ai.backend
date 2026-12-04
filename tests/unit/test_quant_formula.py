@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from src.quant.formula import (LIMITS, Call, Const, FormulaError, Var, canonicalize, compile_formula, dsl_spec,
-                               evaluate, fingerprint, parse, random_formula, render, validate)
+from src.quant.formula import (LIMITS, VARIABLES, Call, Const, FormulaError, Var, canonicalize, compile_formula,
+                               dsl_spec, evaluate, fingerprint, parse, random_formula, render, validate)
 from src.quant.formula.operators import OPERATORS, EvalContext
 
 FIELDS = ("open", "high", "low", "close", "volume", "quote_volume", "trades", "taker_buy_quote_volume", "funding")
@@ -56,6 +56,12 @@ def slice_from(inputs, k):
                            symbols=inputs.symbols)
 
 
+def used(node, kind) -> set:
+    """Nazwy operatorów (kind=Call) albo zmiennych (kind=Var) w drzewie."""
+    own = {node.op if kind is Call else node.name} if isinstance(node, kind) else set()
+    return own.union(*(used(a, kind) for a in getattr(node, "args", ())))
+
+
 def ev(text, inputs):
     return evaluate(compile_formula(text).node, inputs)
 
@@ -70,7 +76,7 @@ class TestNoLookAhead(unittest.TestCase):
     def test_random_formulas_ignore_the_future(self):
         rng = random.Random(1234)
         inputs = make_inputs(T=200, N=5)
-        checked = 0
+        checked, ops, variables = 0, set(), set()
         for i in range(1000):
             node = random_formula(rng, max_depth=4, windows=(1, 2, 3, 6, 12, 24, 48))
             t = rng.randrange(20, 190)
@@ -78,7 +84,12 @@ class TestNoLookAhead(unittest.TestCase):
             other = evaluate(node, perturb_after(inputs, t, seed=i))
             np.testing.assert_array_equal(base[:t + 1], other[:t + 1], err_msg=render(node))
             checked += 1
+            ops |= used(node, Call)
+            variables |= used(node, Var)
         self.assertEqual(checked, 1000)
+        # nowy operator albo zmienna w DSL-u automatycznie przechodzi przez ten test - albo test pada
+        self.assertEqual(sorted(set(OPERATORS) - ops), [], "operators never exercised by the look-ahead test")
+        self.assertEqual(sorted(set(VARIABLES) - variables), [], "variables never exercised by the look-ahead test")
 
     def test_value_does_not_depend_on_panel_start(self):
         rng = random.Random(99)

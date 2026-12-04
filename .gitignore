@@ -22,6 +22,8 @@ image.tar
 *.txt
 *.log
 *.json
+# snapshoty testów (bramka regresji silnika quant - tests/unit/test_quant_golden.py)
+!tests/unit/data/*.json
 *.png
 # agent factory (agent-core) run reports and audit logs
 .agent-runs/

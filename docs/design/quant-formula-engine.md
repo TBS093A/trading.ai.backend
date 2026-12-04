@@ -316,7 +316,17 @@ przyda się dopiero przy setkach.
 - `src/quant/research/backtest.py`: rebalans na zamknięciu świecy sygnału (`times[t] + 1h`), wejście po
   `open[t+1]`, wyjście po `open[t+1+H]`; delisting w trakcie = ostatnie dostępne `close`. Funding sumowany ze
   świec zamykających się o pełnej godzinie rozliczenia (co 8h). Wagi między rebalansami nie dryfują (obrót od
-  poprzednich wag docelowych). `ENGINE_VERSION = 1` w każdej próbie i backteście.
+  poprzednich wag docelowych). `ENGINE_VERSION` w każdej próbie i backteście (obecnie 3: sygnał przez
+  `portfolio.portfolio_signal`, ten sam co na koncie).
+- Testy chroniące silnik:
+  - `test_quant_formula.TestNoLookAhead`: 1000 losowych wzorów, podmiana danych po chwili t nie zmienia
+    wyniku do t; test pada, gdy któryś operator albo zmienna DSL-a nie został w nim użyty;
+  - `test_quant_lookahead`: brak look-ahead w całym potoku (ekspozycje na faktory, neutralizacja, wagi,
+    wynik backtestu) i zgodność backtest - konto (wagi z `build_targets` odtwarzają wynik brutto rebalansu);
+  - `test_quant_golden`: metryki baseline'ów na deterministycznym panelu (z późnym listingiem, delistingiem,
+    dziurami i zmiennym fundingiem) vs snapshot `tests/unit/data/quant_golden.json`. Zmiana liczb bez
+    podbicia `ENGINE_VERSION` = czerwony CI z tabelą różnic; po świadomej zmianie
+    `QUANT_GOLDEN_UPDATE=1 python -m unittest tests.unit.test_quant_golden` i commit snapshotu.
 - Reżimy: BTC w chwilach rebalansu, średnia 30 okresów i jej nachylenie z 7 okresów (`up` / `down` / `side`);
   flaga `single_regime`, gdy Sharpe > 0 tylko w jednym reżimie (min. 30 okresów).
 - `icir` jest liczony per okres rebalansu (nie rocznie), stąd próg 0,1 zamiast 0,3.
