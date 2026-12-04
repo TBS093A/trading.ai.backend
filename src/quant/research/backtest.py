@@ -20,12 +20,15 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from ..portfolio import WeightSettings, neutralize, target_weights
+from ..portfolio import WeightSettings, portfolio_signal, target_weights
 from ..risk import ExposureCache, RiskSettings
 
 # Zmiana mechaniki backtestu = nowa wersja; wyniki różnych wersji nie są porównywane.
+# Pilnuje tego tests/unit/test_quant_golden.py (wynik baseline'ów vs zapisany snapshot).
 # 2: neutralizacja faktorów ryzyka przed wagami (domyślnie beta do BTC).
-ENGINE_VERSION = 2
+# 3: sygnał przez portfolio_signal (z-score z winsoryzacją, potem neutralizacja) - jak na koncie;
+#    wcześniej backtest neutralizował surowy score i przy wartościach odstających wagi różniły się od konta.
+ENGINE_VERSION = 3
 HOUR_MS = 3_600_000
 FUNDING_PERIOD_MS = 8 * HOUR_MS
 DECAY_HORIZONS = (4, 24, 72, 168)
@@ -158,8 +161,7 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
         entry_row, exit_row = t + 1, t + 1 + H
         entry = open_[entry_row]
         s = np.where(np.isnan(entry) | (entry <= 0), np.nan, score[t])
-        if exposures.enabled:
-            s = neutralize(s, exposures.at(t))
+        s = portfolio_signal([s], [1.0], exposures.at(t) if exposures.enabled else None)
         weights = target_weights(s, settings.weights)
         ret = _exit_prices(open_, close, entry_row, exit_row) / entry - 1.0     # surowa (NaN) - do IC
         held = slice(entry_row, exit_row)

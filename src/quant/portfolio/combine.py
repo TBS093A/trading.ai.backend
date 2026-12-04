@@ -100,6 +100,16 @@ def combine_scores(scores: Sequence[np.ndarray], alphas: Sequence[float]) -> np.
     return np.where(present.any(axis=0), total, np.nan)
 
 
+def portfolio_signal(scores: Sequence[np.ndarray], alphas: Sequence[float],
+                     exposures: Optional[np.ndarray] = None) -> np.ndarray:
+    """Sygnał, z którego powstają wagi: połączone score'y wzorów, po neutralizacji faktorów (exposures [N, K]).
+    Jedno źródło dla backtestu (jeden wzór, alpha 1) i konta - paper ma mierzyć ten sam portfel co sito."""
+    combined = combine_scores(scores, alphas)
+    if len(combined) and exposures is not None:
+        combined = neutralize(combined, exposures)
+    return combined
+
+
 def ledoit_wolf(returns: np.ndarray) -> np.ndarray:
     """Kowariancja z shrinkage do skalowanej jedynki (Ledoit & Wolf 2004). returns [T, N] bez NaN."""
     x = np.asarray(returns, dtype=float)
@@ -156,9 +166,7 @@ def build_targets(scores: Sequence[np.ndarray], alphas: Sequence[float], returns
                   exposures: Optional[np.ndarray] = None) -> Dict:
     """Pełny potok: score'y wzorów -> (neutralizacja) -> wagi docelowe po vol targetingu i limicie obrotu.
     exposures [N, K] z risk.factor_exposures dla settings.risk; None = bez neutralizacji faktorów."""
-    combined = combine_scores(scores, alphas)
-    if len(combined) and exposures is not None:
-        combined = neutralize(combined, exposures)
+    combined = portfolio_signal(scores, alphas, exposures)
     raw = target_weights(combined, settings.weights) if len(combined) else np.zeros(len(current))
     vt = vol_target(raw, returns, settings)
     # pierwsze budowanie portfela (brak pozycji) bez limitu obrotu - inaczej trwałoby kilka dni
