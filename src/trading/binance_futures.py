@@ -204,7 +204,16 @@ class BinanceFuturesExchange:
         params["newOrderRespType"] = "RESULT"
         if btype == "LIMIT":
             params.update(timeInForce="GTC", price=_fmt(rules.price(order["price"])))
-        return self._order_state(await self.client.request("POST", "/fapi/v1/order", params))
+        state = self._order_state(await self.client.request("POST", "/fapi/v1/order", params))
+        if state.filled_qty > 0 and state.avg_price <= 0:
+            # The POST response of a filled MARKET order can carry avgPrice "0" (seen on the testnet:
+            # FILLED, executedQty set, avgPrice 0, the real price only on a later GET). Recording that
+            # would book the fill at price 0, so ask for the order again.
+            fresh = await self.client.request("GET", "/fapi/v1/order", {"symbol": sym, "orderId": state.exchange_order_id})
+            state = self._order_state(fresh)
+            if state.avg_price <= 0:
+                raise RuntimeError(f"{sym}: order {state.client_order_id} filled {state.filled_qty} without a price")
+        return state
 
     async def get(self, order: Dict[str, Any]) -> Optional[OrderState]:
         """Stan po client order id; None = giełda nie zna zlecenia."""
@@ -274,8 +283,12 @@ class BinanceFuturesExchange:
 
     @staticmethod
     def _order_state(body: Dict[str, Any]) -> OrderState:
+        filled = float(body.get("executedQty") or 0)
+        avg = float(body.get("avgPrice") or 0)
+        if avg <= 0 and filled > 0 and float(body.get("cumQuote") or 0) > 0:
+            avg = float(body["cumQuote"]) / filled            # quote filled / qty filled = average price
         return OrderState(body["clientOrderId"], str(body["orderId"]), ORDER_STATUS.get(body["status"], "open"),
-                          float(body.get("executedQty") or 0), float(body.get("avgPrice") or 0),
+                          filled, avg,
                           int(body.get("updateTime") or body.get("time") or 0), str(body["orderId"]))
 
     @staticmethod
