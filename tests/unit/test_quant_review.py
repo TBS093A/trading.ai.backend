@@ -159,6 +159,9 @@ class TestSync(unittest.TestCase):
         self.assertEqual((out["action"], out["status"], out["title"]), ("comment", "ok", ANSWER["title"]))
         self.assertTrue(out["comment"].startswith("## Przegląd LLM"))
         self.assertEqual(parse_state(out["body"])["llm"], "done")
+        self.assertNotIn("⚪ niedostępny", out["body"])                # header says the review is there
+        self.assertIn("🟢 dostępny w komentarzu", out["body"])
+        self.assertIn("<summary>Raport kalibracji sita</summary>", out["body"])   # reports stay
         still = run_sync(FakeLLM(raises=BILLING), open_body=pending)  # still unavailable, same reports
         self.assertEqual(still["action"], "bump")
 
@@ -168,6 +171,15 @@ class TestSync(unittest.TestCase):
         self.assertEqual(run_sync(FakeLLM(), previous=closed, force=True)["action"], "create")
         legacy = f"old review\n<!-- {MARKER}{fingerprint(CALIBRATION, RESEARCH)} -->"   # before the state footer
         self.assertEqual(run_sync(FakeLLM(), previous=legacy)["action"], "skip")
+
+    def test_closed_pending_issue_gets_its_review_without_duplicates(self):
+        closed_pending = run_sync(None)["body"]                      # closed before the LLM came back
+        out = run_sync(FakeLLM(), previous=closed_pending)
+        self.assertEqual((out["action"], out["status"], out["title"]), ("create", "ok", ANSWER["title"]))
+        again = run_sync(FakeLLM(raises=BILLING), previous=closed_pending)   # still unavailable
+        self.assertEqual(again["action"], "skip")                    # no copy of the closed issue
+        self.assertIn("credit balance", again["reason"])
+        self.assertEqual(run_sync(None, previous=closed_pending)["action"], "skip")
 
     def test_cli_sync_writes_action_files(self):
         import json

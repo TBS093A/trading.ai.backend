@@ -238,7 +238,7 @@ def fallback(calibration, research, reports: Dict[str, Optional[str]], reason: s
     fp_rate = (calibration or {}).get("noise", {}).get("false_positive_rate")
     title = (f"raporty bez przeglądu LLM - sito: {len(passed)} wzór(y) przeszło, "
              f"fałszywe alarmy {_pct(fp_rate)}")
-    lines = [f"**Przegląd LLM:** ⚪ niedostępny - {reason}", "",
+    lines = [f"{UNAVAILABLE_PREFIX} - {reason}", "",
              "Poniżej najważniejsze liczby i pełne raporty. Przegląd LLM dopisze się komentarzem, gdy LLM będzie "
              "znów dostępny.", "", "## Najważniejsze liczby", ""] + key_numbers(calibration, research) + [""]
     for name, text in reports.items():
@@ -265,6 +265,22 @@ def parse_state(body: Optional[str]) -> Optional[Dict[str, Any]]:
             pass
     legacy = re.search(re.escape(MARKER) + r"([0-9a-f]+)", body)
     return {"latest": legacy.group(1), "seen": 1, "llm": "done"} if legacy else None
+
+
+UNAVAILABLE_PREFIX = "**Przegląd LLM:** ⚪ niedostępny"
+
+
+def mark_reviewed(body: str) -> str:
+    """Header of a reports-only issue once its review has been added as a comment (the reports stay)."""
+    lines = body.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith(UNAVAILABLE_PREFIX):
+            lines[i] = ("**Przegląd LLM:** 🟢 dostępny w komentarzu poniżej. Raporty, które czekały na przegląd, "
+                        "zostają tu bez zmian.")
+            if i + 2 < len(lines) and lines[i + 2].startswith("Poniżej najważniejsze liczby"):
+                lines[i + 2] = "Poniżej najważniejsze liczby i pełne raporty."
+            break
+    return "\n".join(lines)
 
 
 def with_state(body: str, state: Dict[str, Any], run_url: Optional[str]) -> str:
@@ -298,7 +314,8 @@ async def sync(calibration, research, reports: Dict[str, Optional[str]], open_bo
             if out:
                 new = {"latest": fp, "seen": 1, "last": today, "llm": "done"}
                 return {"action": "comment", "title": out["title"], "status": "ok",
-                        "comment": "## Przegląd LLM\n\n" + out["body"], "body": with_state(open_body, new, run_url)}
+                        "comment": "## Przegląd LLM\n\n" + out["body"],
+                        "body": with_state(mark_reviewed(open_body), new, run_url)}
         if state.get("latest") != fp:
             fb = fallback(calibration, research, reports, "issue jest otwarte - LLM czeka na jego zamknięcie"
                           if state.get("llm") != "pending" else "nadal niedostępny", run_url)
@@ -311,8 +328,16 @@ async def sync(calibration, research, reports: Dict[str, Optional[str]], open_bo
 
     last = parse_state(previous)
     if not force and last and last.get("latest") == fp:
-        return {"action": "skip", "title": None, "status": "unchanged", "comment": None, "body": None}
-    out, reason = await try_llm(previous)
+        if last.get("llm") != "pending":
+            return {"action": "skip", "title": None, "status": "unchanged", "comment": None, "body": None}
+        # closed while still waiting for the LLM: these reports never got a review - try again, but an
+        # unavailable LLM must not open a copy of the issue that was just closed
+        out, reason = await try_llm(previous)
+        if out is None:
+            return {"action": "skip", "title": None, "status": "unchanged", "comment": None, "body": None,
+                    "reason": reason}
+    else:
+        out, reason = await try_llm(previous)
     llm = "done" if out else "pending"
     if out is None:
         out = fallback(calibration, research, reports, reason, run_url)
