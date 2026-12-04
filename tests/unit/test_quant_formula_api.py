@@ -40,5 +40,55 @@ class TestFormulaApi(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
 
 
+class FakeResearchRepo:
+    async def backtests(self, fingerprint):
+        return [{"trial_id": 3, "period": "dev"}] if fingerprint == "abc" else []
+
+    async def trial_stats(self):
+        return {"trials": 2, "formulas": 2, "groups": [
+            {"generator": "random", "outcome": "validated", "stage": "validation", "n": 1},
+            {"generator": "random", "outcome": "rejected", "stage": "dev", "n": 1}]}
+
+
+class TestResearchApi(unittest.TestCase):
+    def setUp(self):
+        from src.quant.research import ResearchService, ResearchSettings
+
+        app = FastAPI()
+        app.include_router(quant_api.router, prefix=quant_api.PREFIX)
+        app.dependency_overrides[require_auth] = lambda: None
+        app.dependency_overrides[require_admin] = lambda: None
+        app.dependency_overrides[quant_api.get_research] = lambda: ResearchService(
+            None, FakeResearchRepo(), ResearchSettings())
+        self.client = TestClient(app)
+        self.enqueued = []
+        self._original = quant_api._enqueue
+        quant_api._enqueue = lambda name, **kw: self.enqueued.append((name, kw)) or "task-1"
+
+    def tearDown(self):
+        quant_api._enqueue = self._original
+
+    def test_backtest_validates_before_enqueue(self):
+        bad = self.client.post("/quant/formulas/backtest", json={"formula": "rank(close"})
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual(self.enqueued, [])
+        ok = self.client.post("/quant/formulas/backtest", json={"formula": "rank(close)"})
+        self.assertEqual(ok.status_code, 202)
+        self.assertEqual(ok.json()["task_id"], "task-1")
+        self.assertEqual(self.enqueued[0][0], "backtest")
+
+    def test_research_run_rejects_unknown_generator(self):
+        self.assertEqual(self.client.post("/quant/research/runs", json={"generator": "llm"}).status_code, 422)
+        self.assertEqual(self.client.post("/quant/research/runs", json={"generator": "random", "n": 10})
+                         .status_code, 202)
+        self.assertEqual(self.enqueued[0], ("research", {"generator": "random", "n": 10, "seed": None}))
+
+    def test_backtests_404_and_stats(self):
+        self.assertEqual(self.client.get("/quant/backtests/zzz").status_code, 404)
+        self.assertEqual(self.client.get("/quant/backtests/abc").json()["trial_id"], 3)
+        stats = self.client.get("/quant/trials/stats").json()
+        self.assertEqual(stats["generators"]["random"], {"trials": 2, "validated": 1, "pass_rate": 0.5})
+
+
 if __name__ == "__main__":
     unittest.main()
