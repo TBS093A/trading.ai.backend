@@ -41,10 +41,10 @@ class GeneratorService:
         first = await self.research.panels.first_bar_time()
         if first is not None:
             rs = self.research.settings
-            holdout_start = walk_forward(first, now_ms, rs.validation_days, rs.holdout_days).holdout.start
-            # reżim z 30 dni przed HOLDOUT - prompt nie niesie żadnej informacji z okresu HOLDOUT
-            panel = await self.research.panels.panel(max(first, holdout_start - 31 * DAY_MS),
-                                                     holdout_start - HOUR_MS)
+            dev_end = walk_forward(first, now_ms, rs.validation_days, rs.holdout_days).validation.start
+            # reżim z ostatnich 30 dni DEV - prompt nie niesie informacji z VALIDATION ani HOLDOUT (wzór
+            # dopasowany do reżimu VALIDATION przeszedłby sito na VALIDATION z powodu, który sito ma wykluczać)
+            panel = await self.research.panels.panel(max(first, dev_end - 31 * DAY_MS), dev_end - HOUR_MS)
             if len(panel.symbols):
                 builder.market(market_summary(panel))
         return builder.task().build()

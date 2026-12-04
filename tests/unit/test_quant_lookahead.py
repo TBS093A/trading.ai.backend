@@ -31,12 +31,16 @@ RESULT_SERIES = ("gross", "funding", "cost", "net", "turnover", "ic", "rank_ic",
 
 
 def perturb_after(panel: Panel, k: int, seed: int) -> Panel:
-    """Wszystko po wierszu k zastąpione szumem (dodatnie ceny, losowe uniwersum); wiersze <= k bez zmian."""
+    """Wszystko po wierszu k zastąpione szumem (dodatnie ceny, ~20% brakujących świec, losowe uniwersum);
+    wiersze <= k bez zmian. Brakujące świece łapią m.in. wybór kontraktów po istnieniu świecy wejścia."""
     rng = np.random.default_rng(seed)
+    T, N = panel.shape
+    missing = rng.random((T - k - 1, N)) < 0.2
     fields = {}
     for name, values in panel.fields.items():
         noisy = values.copy()
-        noisy[k + 1:] = rng.uniform(1, 1e3, noisy[k + 1:].shape) * (1 if name != "funding" else 1e-6)
+        future = rng.uniform(1, 1e3, noisy[k + 1:].shape) * (1 if name != "funding" else 1e-6)
+        noisy[k + 1:] = np.where(missing, np.nan, future)
         fields[name] = noisy
     universe = panel.universe.copy()
     universe[k + 1:] = rng.random(universe[k + 1:].shape) < 0.5
@@ -54,7 +58,8 @@ class TestPipelineLookAhead(unittest.TestCase):
     def setUpClass(cls):
         cls.panel = synthetic_panel(days=90, seed=21)
         T = len(cls.panel.times)
-        cls.cuts = (T // 2, T - 10 * 24 - 5)
+        # wiersze sygnału rebalansu dziennego (świeca 23:00 UTC) - decyzja w chwili k też jest sprawdzana
+        cls.cuts = (T // 2 // 24 * 24 - 1, (T - 10 * 24) // 24 * 24 - 1)
 
     def test_factor_exposures_use_only_the_past(self):
         for i, k in enumerate(self.cuts):
@@ -72,6 +77,13 @@ class TestPipelineLookAhead(unittest.TestCase):
                     node = compile_formula(text).node
                     base = run_backtest(evaluate(node, self.panel), self.panel, settings, column)
                     alt = run_backtest(evaluate(node, other), other, settings, column)
+                    # decyzja (wagi, obrót) w każdym rebalansie z sygnałem do wiersza k włącznie - także t = k
+                    signal_rows = np.searchsorted(self.panel.times, base.times) - 1
+                    self.assertIn(k, signal_rows)          # cięcie w wierszu rebalansu: sprawdzamy też t = k
+                    decided = signal_rows <= k
+                    np.testing.assert_array_equal(base.weights[decided], alt.weights[decided],
+                                                  err_msg=f"{text} weights k={k} {settings.risk.factors}")
+                    np.testing.assert_array_equal(base.turnover[decided], alt.turnover[decided])
                     mask = known_by(base, self.panel.times, k, settings.rebalance_hours)
                     self.assertGreater(mask.sum(), 10)
                     np.testing.assert_array_equal(base.times[mask], alt.times[mask])
@@ -110,6 +122,8 @@ class TestBacktestExecutionParity(unittest.TestCase):
                     exposures = factor_exposures(panel, t, risk) if risk.factors else None
                     live = build_targets([score[t]], [1.0], np.zeros((0, len(panel.symbols))),
                                          np.zeros(len(panel.symbols)), settings, exposures)["raw"]
+                    np.testing.assert_allclose(live, result.weights[r], rtol=0, atol=1e-15,
+                                               err_msg=f"{text} t={t} factors={risk.factors}")
                     ret = _exit_prices(open_, close, t + 1, t + 1 + H) / open_[t + 1] - 1.0
                     self.assertAlmostEqual(float(np.sum(live * np.nan_to_num(ret))), result.gross[r], places=12,
                                            msg=f"{text} t={t} factors={risk.factors}")
