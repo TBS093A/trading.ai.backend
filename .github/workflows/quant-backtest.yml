@@ -1,0 +1,84 @@
+name: Quant backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      formula:
+        description: "Quant DSL formula (empty runs the built-in baselines)"
+        type: string
+      symbols:
+        description: "Fixed USDT-M universe (5-20 comma-separated symbols)"
+        type: string
+        default: "BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT"
+      end_month:
+        description: "Last included month, YYYY-MM (empty detects latest monthly archive)"
+        type: string
+      months:
+        description: "History in complete months"
+        type: number
+        default: 12
+      random_count:
+        description: "Number of additional seeded random baselines"
+        type: number
+        default: 0
+      fee_bps:
+        description: "Fee per unit of turnover, in basis points"
+        type: number
+        default: 5
+      slippage_bps:
+        description: "Slippage per unit of turnover, in basis points"
+        type: number
+        default: 2
+  pull_request:
+    paths:
+      - ".github/workflows/quant-backtest.yml"
+      - "src/__init__.py"
+      - "src/quant/**"
+      - "tests/unit/test_quant_backtest_cli.py"
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Install research dependency
+        run: python -m pip install numpy==2.5.5
+      - name: Check standalone entry point and report periods
+        run: python -m unittest tests.unit.test_quant_backtest_cli
+      - name: Run backtest
+        env:
+          BACKTEST_FORMULA: ${{ inputs.formula }}
+          BACKTEST_SYMBOLS: ${{ inputs.symbols }}
+          BACKTEST_END_MONTH: ${{ inputs.end_month }}
+          BACKTEST_MONTHS: ${{ inputs.months }}
+          BACKTEST_RANDOM_COUNT: ${{ inputs.random_count }}
+          BACKTEST_FEE_BPS: ${{ inputs.fee_bps }}
+          BACKTEST_SLIPPAGE_BPS: ${{ inputs.slippage_bps }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            BACKTEST_FORMULA='rank(ts_sum(returns, 168))'
+            BACKTEST_SYMBOLS='BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,XRPUSDT'
+            BACKTEST_END_MONTH='2025-01'
+            BACKTEST_MONTHS=1
+            BACKTEST_RANDOM_COUNT=0
+            BACKTEST_FEE_BPS=5
+            BACKTEST_SLIPPAGE_BPS=2
+          fi
+          python -m src.quant.research.cli \
+            --formula="$BACKTEST_FORMULA" --symbols="$BACKTEST_SYMBOLS" \
+            --end-month="$BACKTEST_END_MONTH" --months="$BACKTEST_MONTHS" \
+            --random-count="$BACKTEST_RANDOM_COUNT" --fee-bps="$BACKTEST_FEE_BPS" \
+            --slippage-bps="$BACKTEST_SLIPPAGE_BPS" --output quant-backtest
+          cat quant-backtest/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quant-backtest
+          path: quant-backtest/
+          if-no-files-found: error
