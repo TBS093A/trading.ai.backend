@@ -442,6 +442,13 @@ panel obcięty przed HOLDOUT). Zależności z `tox -e quant-nightly`.
   produkcja (`market_data/adapters/data_vision.py`). HOLDOUT nie jest nawet pobierany. 17 baseline'ów +
   30 losowych wzorów (seed 42), raport DEV / VALIDATION + etapy odrzuceń + sumy SHA-256 archiwów. Nie pada
   na wynikach - to regresja silnika na prawdziwych danych (archiwa zmieniają się raz w miesiącu).
+- **Ręczny eksperyment** (`src/quant/experiment.py`, `.github/workflows/quant-experiment.yml`, tylko
+  `workflow_dispatch`): własne wzory DSL (rozdzielone `;`, opcjonalnie `nazwa: wzór`, do tego baseline'y)
+  na tym samym oknie danych co raport nocny (`nightly.research_window`), z wybranym ostatnim miesiącem,
+  długością historii i kosztami. Wszystkie wzory jednego przebiegu dostają ten sam panel, uniwersum
+  i koszty. Liczone są tylko DEV i VALIDATION - HOLDOUT nie jest pobierany i zostaje dla promocji.
+  Artefakty: `report.md`, `report.json` (metryki, fingerprint, ustawienia, wersja silnika, sumy SHA-256)
+  i `series.csv` (per rebalans: brutto, funding, koszt, netto, obrót, kapitał).
 
 ---
 
