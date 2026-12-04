@@ -1,0 +1,85 @@
+# Manual quant experiment (src/quant/experiment.py): your own DSL formulas on real history, no deploy, no
+# database, no secrets - only public Binance Data Vision archives, the same data path as quant-nightly.
+#
+# Every formula in one run uses the same panel, universe and costs, so the results compare directly.
+# Only DEV and VALIDATION are computed: HOLDOUT is never loaded and stays for the promotion procedure.
+# Artifacts: report.md (also in the run summary), report.json (metrics, formula fingerprint, settings,
+# engine version, archive checksums) and series.csv (per rebalance: gross, funding, cost, net, turnover,
+# equity). The nightly schedule (quant-nightly.yml) is unchanged.
+name: quant-experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      formulas:
+        description: "DSL formulas separated by ';' (optional 'name: formula')"
+        type: string
+        default: "rank(ts_sum(returns, 168))"
+      baselines:
+        description: "also run the 17 hand-written baselines for comparison"
+        type: boolean
+        default: false
+      end_month:
+        description: "last closed month YYYY-MM (empty = latest published archive)"
+        type: string
+        default: ""
+      months:
+        description: "months of history (DEV + VALIDATION + HOLDOUT need >= 15)"
+        type: number
+        default: 18
+      fee_bps:
+        description: "fee per unit of turnover, basis points"
+        type: number
+        default: 5
+      slippage_bps:
+        description: "slippage per unit of turnover, basis points"
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quant-experiment-${{ github.run_id }}
+
+jobs:
+  experiment:
+    name: formula experiment (real data, DEV + VALIDATION)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/cache@v4
+        with:
+          path: .tox
+          key: tox-nightly-${{ runner.os }}-py313-${{ hashFiles('tox.ini') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/data-vision
+          key: data-vision-${{ github.run_id }}
+          restore-keys: data-vision-
+      - name: experiment
+        env:
+          FORMULAS: ${{ inputs.formulas }}
+          BASELINES: ${{ inputs.baselines }}
+          END_MONTH: ${{ inputs.end_month }}
+          MONTHS: ${{ inputs.months }}
+          FEE_BPS: ${{ inputs.fee_bps }}
+          SLIPPAGE_BPS: ${{ inputs.slippage_bps }}
+        run: |
+          set -euo pipefail
+          pip install --quiet tox
+          fee=$(python -c 'import os; print(float(os.environ["FEE_BPS"]) / 10000)')
+          slippage=$(python -c 'import os; print(float(os.environ["SLIPPAGE_BPS"]) / 10000)')
+          args=(--out quant-experiment --cache .cache/data-vision --months "$MONTHS"
+                --end-month "$END_MONTH" --fee "$fee" --slippage "$slippage")
+          if [ -n "$FORMULAS" ]; then args+=(--formula "$FORMULAS"); fi
+          if [ "$BASELINES" = "true" ]; then args+=(--baselines); fi
+          tox -e quant-nightly -- src.quant.experiment "${args[@]}"
+          cat quant-experiment/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: quant-experiment, path: quant-experiment/, if-no-files-found: ignore }

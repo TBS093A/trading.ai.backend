@@ -19,17 +19,19 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from .market_data import MarketDataSettings
+from .market_data import MarketDataSettings, UniverseMember
 from .market_data.adapters.data_vision import DataVisionHistory, archive_panel, month_label
 from .market_data.universe import month_start, next_month_start
 from .research import ENGINE_VERSION, ResearchSettings, hand_written, random_candidates
 from .research.backtest import HOUR_MS
 from .research.offline import NotEnoughHistory, evaluate_all, offline_context, stage_counts
-from .research.protocol import walk_forward
+from .research.protocol import Periods, walk_forward
+from .research.sieve import SieveContext
 
 # Stała lista kandydatów (płynne perpetuale z długą historią, w tym kilka zdjętych / przemianowanych -
 # ich archiwa kończą się w dniu delistingu). Uniwersum to top 30 z nich w każdym miesiącu.
@@ -52,21 +54,51 @@ def _brief(m: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return {k: m.get(k) for k in METRIC_KEYS if k in m} if m else None
 
 
-def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[str] = CANDIDATES,
-                    months: int = 18, random_n: int = 30, seed: int = 42,
-                    settings: ResearchSettings = ResearchSettings(),
-                    market: MarketDataSettings = MarketDataSettings()) -> Dict[str, Any]:
-    latest = history.latest_month(now_ms)
+@dataclass
+class Window:
+    """Dane przebiegu: miesiące [start, latest], panel obcięty przed HOLDOUT i kontekst sita."""
+    start: int
+    latest: int
+    periods: Periods
+    members: List[UniverseMember]
+    sources: List[Dict]
+    ctx: SieveContext
+
+
+def research_window(history: DataVisionHistory, latest: int, symbols: Sequence[str], months: int,
+                    settings: ResearchSettings, market: MarketDataSettings) -> Window:
+    """Ostatni miesiąc `latest` i `months` miesięcy wstecz. HOLDOUT nie jest ładowany - panel kończy się
+    świecę przed nim, więc nic z niego nie trafia do metryk."""
     start = latest
     for _ in range(months - 1):
         start = month_start(start - 1)
-    as_of = next_month_start(latest)                       # koniec ostatniego opublikowanego miesiąca
-
+    as_of = next_month_start(latest)                       # koniec ostatniego miesiąca
     periods = walk_forward(start, as_of, settings.validation_days, settings.holdout_days)
     if periods.dev.end <= start:
         raise NotEnoughHistory(f"{months} months are not enough for DEV + VALIDATION + HOLDOUT")
     panel, members, sources = archive_panel(history, symbols, start, periods.holdout.start - HOUR_MS, market)
-    ctx = offline_context(panel, settings, as_of)
+    return Window(start, latest, periods, members, sources, offline_context(panel, settings, as_of))
+
+
+def data_section(history: DataVisionHistory, w: Window, symbols: Sequence[str]) -> Dict[str, Any]:
+    return {"source": "Binance Data Vision USDT-M monthly", "first_month": month_label(w.start),
+            "last_month": month_label(w.latest), "candidates": list(symbols), "archives": len(w.sources),
+            "downloaded": getattr(history.client, "downloads", None), "sources": w.sources}
+
+
+def periods_section(w: Window) -> Dict[str, Any]:
+    p = w.periods
+    return {"dev": [_iso(p.dev.start), _iso(p.dev.end)],
+            "validation": [_iso(p.validation.start), _iso(p.validation.end)],
+            "holdout_hidden_from": _iso(p.holdout.start)}
+
+
+def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[str] = CANDIDATES,
+                    months: int = 18, random_n: int = 30, seed: int = 42,
+                    settings: ResearchSettings = ResearchSettings(),
+                    market: MarketDataSettings = MarketDataSettings()) -> Dict[str, Any]:
+    w = research_window(history, history.latest_month(now_ms), symbols, months, settings, market)
+    ctx, members = w.ctx, w.members
 
     baselines = evaluate_all(hand_written(), ctx, dedupe=False)
     randoms = evaluate_all(random_candidates(random_n, seed=seed), ctx, dedupe=True)
@@ -84,12 +116,8 @@ def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[s
     return {
         "engine_version": ENGINE_VERSION,
         "generated_at": _iso(now_ms),
-        "data": {"source": "Binance Data Vision USDT-M monthly", "first_month": month_label(start),
-                 "last_month": month_label(latest), "candidates": list(symbols), "archives": len(sources),
-                 "downloaded": getattr(history.client, "downloads", None), "sources": sources},
-        "periods": {"dev": [_iso(periods.dev.start), _iso(periods.dev.end)],
-                    "validation": [_iso(periods.validation.start), _iso(periods.validation.end)],
-                    "holdout_hidden_from": _iso(periods.holdout.start)},
+        "data": data_section(history, w, symbols),
+        "periods": periods_section(w),
         "universe": {month_label(t): sorted(s) for t, s in sorted(snapshots.items())},
         "settings": {"validation_days": settings.validation_days, "holdout_days": settings.holdout_days,
                      "fee": settings.fee, "slippage": settings.slippage, "neutralize": list(settings.neutralize),
