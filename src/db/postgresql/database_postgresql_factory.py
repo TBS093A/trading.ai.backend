@@ -1,6 +1,7 @@
 import re
 from typing import Dict, List, Type
 from .tables import *
+from ...quant.market_data.adapters.tables import QuantMarketDataTable
 import asyncpg
 import logging
 
@@ -55,6 +56,8 @@ class DatabasePostgreSQLFactory:
         'harmonic_strength_models': HarmonicStrengthModelsTable,
         'harmonic_variant_reports': HarmonicVariantReportsTable,
         'trading_accounts': TradingTable,
+        # Moduły quant trzymają klasy tabel u siebie (src/quant/<moduł>/adapters/tables.py).
+        'quant_contracts': QuantMarketDataTable,
     }
     
     def __init__(self, pool: asyncpg.Pool):
@@ -152,6 +155,10 @@ class DatabasePostgreSQLFactory:
     def get_trading_table(self) -> TradingTable:
         """Trading z sygnałów setupów (src/trading): konta, sygnały, zlecenia, pozycje, dziennik."""
         return self.get_table('trading_accounts')
+
+    def get_quant_market_data_table(self) -> QuantMarketDataTable:
+        """Quant market_data: kontrakty, świece 1h, funding, uniwersum (src/quant/market_data)."""
+        return self.get_table('quant_contracts')
 
     def get_all_tables(self) -> Dict[str, AbstractTable]:
         """Zwraca wszystkie tabele."""

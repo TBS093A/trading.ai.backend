@@ -98,6 +98,22 @@ MIGRATIONS: List[Migration] = [
         "ALTER TABLE technical_analysis_harmonic_setups ADD COLUMN IF NOT EXISTS pre_confluences_json JSONB",
         "ALTER TABLE harmonic_strength_models ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT 'entry'",
     ]),
+    # Quant market_data (src/quant/market_data): co godzinę (:02) świece 1h i funding z Binance USDT-M
+    # Futures, codziennie 00:10 przeliczenie uniwersum. Pierwsze przebiegi robią backfill (budżet zapytań).
+    Migration(7, "quant_market_data_cron", [
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_market_data_sync') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, minute, timezone, enabled)
+           SELECT 'Hourly quant market data sync - _run_quant_market_data_sync', id, 2, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_market_data_sync'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+        "INSERT INTO system_sync_job (process) VALUES ('_run_quant_universe_rebuild') ON CONFLICT (process) DO NOTHING",
+        """INSERT INTO cron_system_sync_job (name, system_sync_job_id, hour, minute, timezone, enabled)
+           SELECT 'Daily quant universe rebuild - _run_quant_universe_rebuild', id, 0, 10, 'UTC', TRUE
+           FROM system_sync_job WHERE process = '_run_quant_universe_rebuild'
+             AND NOT EXISTS (SELECT 1 FROM cron_system_sync_job c
+                             WHERE c.system_sync_job_id = system_sync_job.id)""",
+    ]),
 ]
 
 
