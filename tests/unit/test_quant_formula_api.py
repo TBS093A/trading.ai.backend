@@ -189,7 +189,7 @@ class TestFormulaAccountsApi(unittest.TestCase):
         self.assertEqual(self.table.events, ["account_created"])
 
     def test_unknown_settings_rejected(self):
-        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"leverage": 5}})
+        r = self.client.post("/quant/accounts", json={"name": "x", "settings": {"hedge_mode": True}})
         self.assertEqual(r.status_code, 422)
         self.assertEqual(self.table.created, [])
 
