@@ -22,6 +22,7 @@ forbidden_modules =
     src.quant.monitor
     src.quant.wiring
     src.quant.nightly
+    src.quant.review
     src.api
     src.db
     src.trading
@@ -77,3 +78,4 @@ forbidden_modules =
     src.quant.monitor
     src.quant.generator
     src.quant.nightly
+    src.quant.review
