@@ -1,6 +1,6 @@
 """
 Tabele modułu market_data (repozytorium Postgres). Rejestrowane w DatabasePostgreSQLFactory jak pozostałe,
-więc init_db(), migracje i janitor działają bez zmian; przy wydzieleniu serwisu wychodzą razem z modułem.
+więc init_db(), migracje i janitor działają bez zmian.
 
 Odczyty idą bezpośrednio przez pool (nie AbstractTable.fetch_*), żeby błąd SQL był wyjątkiem, a nie
 pustą listą - pusty panel z powodu błędu wyglądałby jak brak danych.
@@ -9,8 +9,8 @@ pustą listą - pusty panel z powodu błędu wyglądałby jak brak danych.
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ....db.postgresql.tables.abstract_table import AbstractTable
-from ..domain import Bar, Contract, FundingRate, UniverseMember
+from ....quant.market_data.domain import Bar, Contract, FundingRate, UniverseMember
+from .abstract_table import AbstractTable
 
 logger = logging.getLogger(__name__)
 

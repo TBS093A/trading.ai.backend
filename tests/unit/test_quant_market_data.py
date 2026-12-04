@@ -22,6 +22,7 @@ from src.auth import require_admin, require_auth
 from src.quant.market_data import (HOUR_MS, Bar, Contract, FundingRate, MarketDataError, MarketDataService,
                                    MarketDataSettings, RateLimited, UniverseMember, build_panel,
                                    last_closed_open_time)
+from src.api.exchanges.binance_futures import BinanceFuturesClient
 from src.quant.market_data.adapters.binance_fapi import BinanceFapiClient
 from src.quant.market_data.universe import (month_start, next_month_start, select_members, snapshot_times,
                                             window_bounds)
@@ -71,7 +72,8 @@ class FakeFapi:
         return {"symbol": symbol, "baseAsset": base, "quoteAsset": quote, "status": status,
                 "contractType": ctype, "onboardDate": listing}
 
-    async def __call__(self, url):
+    async def __call__(self, method, url, headers):
+        assert method == "GET" and not headers        # tylko publiczne, niepodpisane zapytania
         parts = urlsplit(url)
         params = dict(parse_qsl(parts.query))
         self.calls.append((parts.path, params))
@@ -190,17 +192,22 @@ def settings(**kw) -> MarketDataSettings:
     return MarketDataSettings(**base)
 
 
+def fapi_client(fapi, base_url="https://fapi.test") -> BinanceFapiClient:
+    """Adapter market_data nad wspólnym klientem z src/api (tryb publiczny) i atrapą giełdy."""
+    return BinanceFapiClient(BinanceFuturesClient.public(base_url, fapi))
+
+
 def service(fapi=None, repo=None, **kw):
     fapi = fapi or FakeFapi()
     repo = repo or MemoryRepo()
-    svc = MarketDataService(BinanceFapiClient("https://fapi.test", fapi), repo, settings(**kw), sleep=no_sleep)
+    svc = MarketDataService(fapi_client(fapi), repo, settings(**kw), sleep=no_sleep)
     return svc, fapi, repo
 
 
 class TestBinanceFapiClient(unittest.TestCase):
     def setUp(self):
         self.fapi = FakeFapi()
-        self.client = BinanceFapiClient("https://fapi.test/", self.fapi)
+        self.client = fapi_client(self.fapi, "https://fapi.test/")
 
     def test_perpetual_contracts_filters_type_and_quote(self):
         symbols = {c.symbol for c in run(self.client.perpetual_contracts("USDT"))}
@@ -239,6 +246,12 @@ class TestBinanceFapiClient(unittest.TestCase):
         with self.assertRaises(MarketDataError) as ctx:
             run(self.client.klines("BTCUSDT", ms(2026, 3, 1), ms(2026, 3, 2), 10))
         self.assertNotIsInstance(ctx.exception, RateLimited)
+
+    def test_public_client_never_signs(self):
+        public = BinanceFuturesClient.public("https://fapi.test", self.fapi)
+        with self.assertRaises(ValueError):
+            run(public.request("GET", "/fapi/v2/balance"))
+        self.assertNotIn("***", repr(public))          # brak klucza, nie zamaskowany klucz
 
 
 class TestMarketDataSync(unittest.TestCase):

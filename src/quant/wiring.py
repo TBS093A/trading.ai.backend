@@ -8,11 +8,14 @@ import os
 import time
 from typing import Optional
 
+from ..api.api_fabric import ApiFabric
+from ..api.exchanges.binance_futures import Transport
 from .execution import ExecutionService, FormulaAccountSettings, PaperVenue
 from .execution.adapters.accounts import TradingAccounts
-from .generator import BudgetGuard, GeneratorService, GeneratorSettings
+from .generator import BudgetGuard, GeneratorError, GeneratorService, GeneratorSettings
+from .generator.adapters.llm import StructuredLLM
 from .market_data import MarketDataService, MarketDataSettings
-from .market_data.adapters.binance_fapi import BinanceFapiClient, Transport
+from .market_data.adapters.binance_fapi import BinanceFapiClient
 from .monitor import AlertDispatcher, MonitorService, MonitorSettings, recipients_from_env
 from .registry import RegistryService, RegistrySettings
 from .research import ResearchService, ResearchSettings
@@ -32,7 +35,7 @@ def market_data_service(db, settings: Optional[MarketDataSettings] = None,
                         transport: Optional[Transport] = None) -> MarketDataService:
     settings = settings or MarketDataSettings.from_env()
     return MarketDataService(
-        client=BinanceFapiClient(settings.base_url, transport),
+        client=BinanceFapiClient(ApiFabric().get_binance_futures_public_api(settings.base_url, transport)),
         repo=db.get_factory().get_quant_market_data_table(),
         settings=settings,
     )
@@ -49,15 +52,18 @@ def registry_service(db, settings: Optional[ResearchSettings] = None) -> Registr
 
 
 def llm_client(settings: GeneratorSettings, spent_today) -> BudgetGuard:
-    """Dostawca z QUANT_LLM_PROVIDER (domyślnie openai), za dziennym limitem kosztu."""
-    if settings.provider == "anthropic":
-        from .generator.adapters.anthropic_client import AnthropicStructuredClient
-        client = AnthropicStructuredClient(os.getenv("ANTHROPIC_API_KEY"), settings.model, settings.prices,
-                                           settings.max_output_tokens, settings.effort)
-    else:
-        from .generator.adapters.openai_client import OpenAIStructuredClient
-        client = OpenAIStructuredClient(os.getenv("OPENAI_API_KEY"), settings.model, settings.prices,
-                                        settings.max_output_tokens)
+    """Dostawca z QUANT_LLM_PROVIDER (domyślnie openai): klient z ApiFabric (src/api/llms) za adapterem
+    portu LLMClient i dziennym limitem kosztu."""
+    fabric = ApiFabric()
+    try:
+        if settings.provider == "anthropic":
+            api, options = fabric.get_anthropic_api(), {"effort": settings.effort}
+        else:
+            api, options = fabric.get_openai_api(), {}
+    except Exception as e:      # brak klucza / SDK - generator ma jeden typ błędu
+        raise GeneratorError(f"{settings.provider} client: {e}") from e
+    client = StructuredLLM(api, settings.provider, settings.model, settings.prices, settings.max_output_tokens,
+                           **options)
     return BudgetGuard(client, settings.daily_budget_usd, spent_today)
 
 
@@ -95,9 +101,10 @@ def execution_service(db) -> ExecutionService:
         if exchange not in formula_exchanges():
             raise ValueError(f"exchange {exchange} is not enabled for formula accounts "
                              f"(mainnet needs QUANT_ALLOW_MAINNET=true)")
-        from ..trading import binance_futures
+        from ..trading.binance_futures import BinanceFuturesExchange
         from .execution.binance import BinanceVenue
-        return BinanceVenue(binance_futures.from_env(exchange), repo, settings.execution, exchange)
+        client = ApiFabric().get_binance_futures_api(exchange)
+        return BinanceVenue(BinanceFuturesExchange(client), repo, settings.execution, exchange)
 
     return ExecutionService(panels=monitor.panels, formulas=factory.get_quant_registry_table(),
                             accounts=TradingAccounts(factory.get_trading_table()), repo=repo,

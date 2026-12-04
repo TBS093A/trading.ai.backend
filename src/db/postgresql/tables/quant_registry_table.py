@@ -9,8 +9,8 @@ status chroni przed równoległą zmianą (optimistic concurrency).
 import json
 from typing import Any, Dict, List, Optional, Sequence
 
-from ....db.postgresql.tables.abstract_table import AbstractTable
-from ..domain import Formula
+from ....quant.registry.domain import Formula
+from .abstract_table import AbstractTable
 
 FORMULA_COLUMNS = ("formula_hash", "formula", "canonical", "status", "generator", "created_at", "status_changed_at",
                    "hypothesis", "family", "parent_hash", "generation_run_id", "last_trial_id", "score")

@@ -88,7 +88,10 @@ class Config:
         
         # OpenAI API konfiguracja
         self.openai_api_key = os.getenv("OPENAI_API_KEY")
-        
+
+        # Anthropic API konfiguracja (opcjonalnie - bez klucza SDK bierze ANTHROPIC_AUTH_TOKEN / profil)
+        self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY")
+
         # Database konfiguracja
         self.database_url = os.getenv("DATABASE_URL")
         self.test_database_url = os.getenv("TEST_DATABASE_URL")
@@ -290,6 +293,13 @@ class Config:
         """Konfiguracja OpenAI API jako słownik"""
         return {
             'api_key': self.openai_api_key
+        }
+
+    @property
+    def anthropic_config(self) -> dict:
+        """Konfiguracja Anthropic API jako słownik"""
+        return {
+            'api_key': self.anthropic_api_key
         }
     
     @property

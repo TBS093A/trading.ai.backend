@@ -6,6 +6,8 @@ import tiktoken
 from typing import Optional, Dict, Any, List, Union
 from openai import AsyncOpenAI, RateLimitError
 
+from .structured import StructuredCompletion, parse_json
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
@@ -50,7 +52,7 @@ class OpenaiAPI:
         }
     }
 
-    def __init__(self, api_key: str, prompt: str = "{message}"):
+    def __init__(self, api_key: str, prompt: str = "{message}", client: Any = None):
         """
         Inicjalizacja klienta OpenAI.
 
@@ -58,17 +60,43 @@ class OpenaiAPI:
             api_key: Klucz API OpenAI
             prompt: prompt do analizy - wymagane zmienne formatowane:
                 {message} - wiadomość do analizy
+            client: gotowy klient SDK (testy - atrapa); wtedy api_key nie jest wymagany
         """
+        self.prompt = prompt
+        if client is not None:
+            self.__client = client
+            return
         if not api_key:
             logger.error("Brak klucza API OpenAI. Ustaw zmienną środowiskową OPENAI_API_KEY.")
             raise APIKeyMissingError("Brak klucza API OpenAI. Ustaw zmienną środowiskową OPENAI_API_KEY.")
-        
+
         try:
             self.__client = AsyncOpenAI(api_key=api_key)
-            self.prompt = prompt
         except Exception as e:
             logger.error(f"Błąd inicjalizacji klienta OpenAI: {e}", exc_info=True)
             raise APIKeyMissingError(f"Błąd inicjalizacji klienta OpenAI: {e}")
+
+    async def complete_structured(self, system: str, prompt: str, schema: Dict[str, Any], name: str,
+                                  model: str, max_tokens: int) -> StructuredCompletion:
+        """Jedno wywołanie Chat Completions z response_format json_schema (strict). Odmowa, ucięcie i zły
+        JSON wracają w StructuredCompletion.error razem z usage - wyjątek tylko przy błędzie API."""
+        response = await self.__client.chat.completions.create(
+            model=model,
+            max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            response_format={"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": True}},
+        )
+        usage = response.usage
+        choice = response.choices[0]
+        message = choice.message
+        if getattr(message, "refusal", None):
+            data, error = None, f"model refused: {message.refusal}"
+        elif choice.finish_reason == "length":
+            data, error = None, "response truncated (max_tokens)"
+        else:
+            data, error = parse_json(message.content)
+        return StructuredCompletion(data=data, model=model, input_tokens=int(usage.prompt_tokens),
+                                    output_tokens=int(usage.completion_tokens), error=error)
 
     def _extract_error_details(self, error: RateLimitError) -> Dict[str, Any]:
         """
