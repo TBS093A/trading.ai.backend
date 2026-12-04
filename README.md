@@ -299,6 +299,31 @@ Typical first steps after start: log in as the admin from `ADMIN_*`, add tracked
 
 ---
 
+## Quant backtests in GitHub Actions
+
+Open **Actions → Quant backtest → Run workflow** on GitHub. Leave the formula empty to run the
+built-in baselines, or enter a DSL expression such as `rank(ts_sum(returns, 168))`. You can select
+the fixed USDT-M universe, the history length, the last included month, seeded random baselines,
+and fee and slippage assumptions. The workflow uses public monthly futures archives from
+[Binance Data Vision](https://data.binance.vision/) and needs no deployment, database, or API keys.
+With no end month specified it looks for the latest available completed month. Use an explicit
+end month and the same symbols to repeat an experiment.
+
+The run summary shows net return, Sharpe, drawdown, rank IC, turnover, and coverage. Download the
+`quant-backtest` artifact for `report.json` (formula fingerprints, settings, archive hashes and metrics),
+`returns.csv` (per-rebalance returns and equity), and `report.md`. A sufficiently long run also reports
+DEV, VALIDATION and HOLDOUT separately, with each window starting flat and excluding positions that
+would exit outside it. All windows are visible in this exploratory workflow. It uses a fixed universe
+chosen by the caller and the research engine's existing cost and funding approximations, which differ
+from the application portfolio's execution model. Symbols need complete monthly candle archives.
+
+The same entry point runs locally with NumPy installed:
+
+```bash
+python -m pip install numpy==2.5.5
+python -m src.quant.research.cli --months 12 --formula 'rank(ts_sum(returns, 168))'
+```
+
 ## Tests
 
 ```bash
