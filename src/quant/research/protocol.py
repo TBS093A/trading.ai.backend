@@ -31,7 +31,7 @@ class Periods:
     holdout: Period
 
 
-def walk_forward(start: int, as_of: int, validation_days: int = 120, holdout_days: int = 60) -> Periods:
+def walk_forward(start: int, as_of: int, validation_days: int = 120, holdout_days: int = 90) -> Periods:
     holdout_start = as_of - holdout_days * DAY_MS
     validation_start = holdout_start - validation_days * DAY_MS
     return Periods(dev=Period("dev", start, validation_start),

@@ -171,9 +171,9 @@ class TestProtocol(unittest.TestCase):
     def test_walk_forward(self):
         as_of = START + 400 * DAY_MS
         p = walk_forward(START, as_of)
-        self.assertEqual(p.dev.end, as_of - 180 * DAY_MS)
+        self.assertEqual(p.dev.end, as_of - 210 * DAY_MS)
         self.assertEqual(p.validation.start, p.dev.end)
-        self.assertEqual(p.validation.end, as_of - 60 * DAY_MS)
+        self.assertEqual(p.validation.end, as_of - 90 * DAY_MS)
         self.assertEqual(p.holdout.start, p.validation.end)
 
     def test_specs_report_reasons(self):

@@ -11,8 +11,8 @@ from .protocol import Thresholds
 
 @dataclass(frozen=True)
 class ResearchSettings:
-    validation_days: int = 120          # VALIDATION = [as_of-180d, as_of-60d)
-    holdout_days: int = 60              # HOLDOUT = ostatnie 60 dni - sito F2 go nie ładuje
+    validation_days: int = 120          # VALIDATION = [as_of-210d, as_of-90d)
+    holdout_days: int = 90              # HOLDOUT = ostatnie 90 dni - sito F2 go nie ładuje (sekcja 19: 60 -> 90)
     rebalance_hours: int = 24
     fee: float = 0.0005
     slippage: float = 0.0002
