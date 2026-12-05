@@ -1,6 +1,6 @@
 """Porty modułu research (adaptery: market_data.MarketDataService, tabele Postgres, atrapy w testach)."""
 
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Set
 
 
 class PanelSource(Protocol):
@@ -27,8 +27,14 @@ class ResearchRepository(Protocol):
 
     async def llm_cost_since(self, start_ms: int) -> float: ...
 
-    async def ledger(self) -> Dict[str, Optional[float]]:
-        """Księga prób: fingerprint -> sr_period DEV ostatniej oceny (None, gdy nie policzono)."""
+    async def ledger(self, engine_version: Optional[int] = None) -> Dict[str, Optional[float]]:
+        """Księga prób: fingerprint -> sr_period DEV ostatniej oceny (None, gdy nie policzono). engine_version
+        = tylko oceny tej wersji silnika (Sharpe'y różnych wersji nie są porównywalne); None = wszystkie."""
+        ...
+
+    async def trial_hashes(self) -> Set[str]:
+        """Fingerprinty wszystkich ocenionych wzorów, każdej wersji silnika - do N w deflated Sharpe
+        (wzór testowany na tych samych danych w starszej wersji nadal był próbą)."""
         ...
 
     async def record_trial(self, trial: Dict[str, Any]) -> int: ...

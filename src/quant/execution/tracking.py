@@ -61,8 +61,11 @@ def period_tracking(weights: Dict[str, float], panel: Any, prev_bar_time: Option
             missing.append(sym)
             continue
         price += w * (p1 / p0 - 1.0)
-        if len(settle):
-            funding -= w * float(rates[settle, j].sum())
+        # funding od ekspozycji w chwili rozliczenia (stała ilość: waga x cena rozliczenia / cena startu),
+        # ta sama reguła co backtest i paper
+        for row in settle:
+            if rates[row, j]:
+                funding -= w * float(rates[row, j]) * _close_at(panel, int(row), j) / p0
     model = price + funding
     realized = equity_before / equity_after_prev - 1.0
     return {"prev_at": prev_at, "model": model, "model_price": price, "model_funding": funding,

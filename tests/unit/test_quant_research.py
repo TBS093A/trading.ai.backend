@@ -49,6 +49,13 @@ def synthetic_panel(days=420, seed=7, persistence=0.97, drift_sd=0.01, noise=0.0
     return Panel(times=times, symbols=SYMBOLS, fields=fields, universe=np.ones((T, N), dtype=bool))
 
 
+def flat(p, price=100.0):
+    """Ten sam panel ze stałymi cenami (pozycje nie dryfują, ekspozycja = waga)."""
+    for name in ("open", "high", "low", "close"):
+        p.fields[name][:] = price
+    return p
+
+
 def run(coro):
     loop = asyncio.new_event_loop()
     try:
@@ -151,8 +158,9 @@ class TestBacktest(unittest.TestCase):
 
     def test_funding_follows_real_settlements(self):
         """Kontrakty rozliczane co 1 h, 4 h i 8 h: funding = waga wykonana x suma stawek z rozliczeń;
-        long płaci dodatnią stawkę, short ją dostaje."""
-        p = synthetic_panel(days=40, funding=0.0)
+        long płaci dodatnią stawkę, short ją dostaje. Ceny stoją, więc ekspozycja przy rozliczeniu = waga
+        (zmienną cenę pokrywa test zgodności z paper w test_quant_portfolio_execution)."""
+        p = flat(synthetic_panel(days=40, funding=0.0))
         T = len(p.times)
         hours = (p.times // HOUR_MS + 1) % 24                       # godzina zamknięcia świecy
         settled = np.full((T, len(SYMBOLS)), np.nan)
@@ -189,8 +197,8 @@ class TestBacktest(unittest.TestCase):
         self.assertTrue((r.turnover[1:] < r.turnover[0]).all())
 
     def test_funding_long_pays_short_receives(self):
-        """Funding dodatni i jednakowy: portfel neutralny (suma wag 0) płaci tyle, ile dostaje."""
-        p = synthetic_panel(days=60, funding=0.001)
+        """Funding dodatni i jednakowy, ceny stoją: portfel neutralny (suma wag 0) płaci tyle, ile dostaje."""
+        p = flat(synthetic_panel(days=60, funding=0.001))
         score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(p.times), 1))
         r = run_backtest(score, p, PLAIN)
         np.testing.assert_allclose(r.funding, 0.0, atol=1e-12)
@@ -329,10 +337,34 @@ class TestSieve(unittest.TestCase):
         self.assertEqual(hours(dev), [0])
         val = res.between(36 * HOUR_MS, 96 * HOUR_MS, H)
         self.assertEqual(hours(val), [48])               # 24 starts before the window
-        edge = res.between(0, 48 * HOUR_MS, H)           # exit exactly on the boundary still counts
-        self.assertEqual(hours(edge), [0, 24])
+        edge = res.between(0, 48 * HOUR_MS, H)           # exit exactly on the boundary = next window's price
+        self.assertEqual(hours(edge), [0])
         self.assertTrue(np.isnan(edge.decay[168]).all())  # a week after the window - not observed in it
-        self.assertEqual(list(edge.decay[4]), [1.0, 1.0])
+        self.assertEqual(list(edge.decay[4]), [1.0])
+        self.assertEqual(hours(res.between(0, 49 * HOUR_MS, H)), [0, 24])
+
+    def test_window_ignores_prices_from_its_end_on(self):
+        """Dane od chwili end włącznie (open pierwszej świecy następnego okna i dalej) nie zmieniają wyniku,
+        IC, decay ani kapitału okna."""
+        p = synthetic_panel(days=60)
+        score = np.tile(np.arange(len(SYMBOLS), dtype=float), (len(p.times), 1))
+        base = run_backtest(score, p, PLAIN)
+        end = int(base.times[20])                                   # granica = chwila rebalansu
+        first = int(np.searchsorted(p.times, end))                 # świeca o open_time = end
+        fields = {k: v.copy() for k, v in p.fields.items()}
+        rng = np.random.default_rng(3)
+        for name in ("open", "high", "low", "close"):
+            fields[name][first:] *= rng.uniform(0.5, 1.5, fields[name][first:].shape)
+        fields["funding"][first:] = 0.01
+        alt = run_backtest(score, Panel(p.times, p.symbols, fields, p.universe), PLAIN)
+        a, b = base.between(int(base.times[0]), end, PLAIN.rebalance_hours), \
+            alt.between(int(alt.times[0]), end, PLAIN.rebalance_hours)
+        self.assertGreater(len(a), 10)
+        for name in ("times", "gross", "funding", "cost", "net", "turnover", "ic", "rank_ic"):
+            np.testing.assert_array_equal(getattr(a, name), getattr(b, name), err_msg=name)
+        for h in a.decay:
+            np.testing.assert_array_equal(a.decay[h], b.decay[h], err_msg=f"decay {h}")
+        np.testing.assert_array_equal(equity_curve(a.times, a.net), equity_curve(b.times, b.net))
 
     def test_baselines_and_random_compile(self):
         for _, text in HAND_WRITTEN:
@@ -376,12 +408,15 @@ class MemoryResearchRepo:
         self.runs_[run_id].update(status=status, n_proposed=n_proposed, n_valid=n_valid,
                                   n_validated=n_validated, error=error)
 
-    async def ledger(self):
+    async def ledger(self, engine_version=None):
         out = {}
         for t in self.trials_:
-            if t["formula_hash"] and t["stage"] != "dedupe":
+            if t["formula_hash"] and t["stage"] != "dedupe" and engine_version in (None, t["engine_version"]):
                 out[t["formula_hash"]] = t["sr_period"]
         return out
+
+    async def trial_hashes(self):
+        return {t["formula_hash"] for t in self.trials_ if t["formula_hash"] and t["stage"] != "dedupe"}
 
     async def record_trial(self, trial):
         self.trials_.append({**trial, "id": len(self.trials_) + 1})
@@ -435,6 +470,26 @@ class TestResearchService(unittest.TestCase):
         self.assertEqual(report["rejected_at"], {"dedupe": 4})
         stats = run(s.trial_stats())
         self.assertEqual(stats["generators"]["random"]["trials"], 8)
+
+    def test_ledger_is_per_engine_version(self):
+        """#27: wzór oceniony tylko starszą wersją silnika dostaje nową ocenę, oceniony bieżącą - dedupe;
+        N prób (deflated Sharpe) liczy oba, a stara próba zostaje w bazie."""
+        from src.quant.research import ENGINE_VERSION
+        s = self.service()
+        run(s.run("random", self.now, n=2, seed=11))               # dwa wzory w bieżącej wersji
+        old, current = s.repo.trials_[0], s.repo.trials_[1]
+        old["engine_version"] = ENGINE_VERSION - 1                   # pierwszy ocenił tylko poprzedni silnik
+        old["sr_period"] = 99.0                                      # Sharpe starej wersji nie wchodzi do księgi
+        ctx_ledgers = run(s._ledgers())
+        self.assertEqual(set(ctx_ledgers["ledger"]), {current["formula_hash"]})
+        self.assertEqual(ctx_ledgers["history"], {old["formula_hash"], current["formula_hash"]})
+        report = run(s.run("random", self.now, n=2, seed=11))
+        stages = {t["formula_hash"]: t["stage"] for t in s.repo.trials_[2:]}
+        self.assertNotEqual(stages[old["formula_hash"]], "dedupe")   # nowa ocena v-bieżąca
+        self.assertEqual(stages[current["formula_hash"]], "dedupe")
+        self.assertEqual(report["n_trials"], 2)
+        self.assertEqual(s.repo.trials_[0]["engine_version"], ENGINE_VERSION - 1)   # historia do audytu
+        self.assertNotIn(99.0, run(s.repo.ledger(ENGINE_VERSION)).values())
 
     def test_adhoc_parse_error_is_a_trial(self):
         s = self.service()

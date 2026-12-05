@@ -288,7 +288,10 @@ Dla każdej chwili rebalansu *t* (domyślnie 00:00 UTC):
    zapada przed poznaniem następnej świecy;
 4. koszty: `(fee_pct + slippage_pct) × Σ|w_wykonane − w_po_dryfie|` (taker, domyślnie 0,05%) - obrót od
    pozycji po dryfie cen, jak na koncie - + funding z prawdziwych rozliczeń w czasie trzymania (interwał
-   8 h / 4 h / 1 h z danych), od wykonanej ekspozycji (long płaci dodatni funding, short go dostaje).
+   8 h / 4 h / 1 h z danych), od ekspozycji w chwili rozliczenia: waga wykonana × cena rozliczenia / cena
+   wejścia, czyli stała ilość kontraktu jak w paper (long płaci dodatni funding, short go dostaje). Cena
+   rozliczenia = close świecy, w której nastąpiło rozliczenie (przybliżenie ceny rozliczeniowej giełdy) -
+   ta sama reguła w backteście, paper i śledzeniu modelu.
 
 Brak SL/TP na poziomie pojedynczego aktywa. Ryzyko kontrolują wagi, limity i stop na poziomie portfela.
 
@@ -327,7 +330,7 @@ przyda się dopiero przy setkach.
   panelu `funding_settled` (stawka w świecy, w której nastąpiło rozliczenie) przez
   `market_data.settlement_rates` - to samo źródło dla backtestu, paper i śledzenia modelu. Pozycje między
   rebalansami dryfują z cenami, obrót liczony od nich. `ENGINE_VERSION` w każdej próbie i backteście
-  (obecnie 5):
+  (obecnie 6):
   - 3: sygnał przez `portfolio.portfolio_signal` (normalizacja + neutralizacja), ten sam co na koncie;
   - 4: wybór kontraktów bez `open[t+1]`. Wcześniej kontrakt bez świecy w następnej godzinie wypadał z wag
     przed ich policzeniem, czyli decyzja w *t* „wiedziała”, czy *t+1* nastąpi. Teraz brak świecy wejścia
@@ -335,6 +338,9 @@ przyda się dopiero przy setkach.
   - 5: okna metryk po chwili wyjścia (rebalans przecinający granicę okna nie należy do żadnego); obrót od
     pozycji po dryfie; brak ceny wejścia nie otwiera pozycji, zostawia dotychczasową; funding z prawdziwych
     rozliczeń od wykonanej ekspozycji.
+  - 6: okno `[start, end)` także dla wyjścia - rebalans z wyjściem dokładnie w `end` (cena = open pierwszej
+    świecy następnego okna) nie należy do okna, decay IC tak samo; funding od ekspozycji w chwili rozliczenia
+    (cena rozliczenia / cena wejścia), zgodnie z paper.
 - `BacktestResult.weights` (R×N): wagi docelowe z chwili rebalansu. Testy porównują je wprost z wagami konta
   i między panelem oryginalnym a podmienionym po *t*. `BacktestResult.held`: wagi wykonane (po zleceniach,
   które nie przeszły) - od nich liczony jest wynik, obrót i funding.
@@ -358,9 +364,15 @@ przyda się dopiero przy setkach.
 - Sito: `Parse → Dedupe → Backtest → Sanity → Dev → Validation`. Sanity na DEV: `coverage ≥ 0,8`,
   `turnover ≤ 0,6`, `n_periods ≥ 180`. `max_corr_active` dochodzi z rejestrem (F3), HOLDOUT przy promocji (F3):
   panel sita kończy się przed początkiem HOLDOUT.
-- Księga prób: `N` dla deflated Sharpe = liczba **różnych** wzorów (fingerprint), wariancja z `sr_period` DEV
-  ostatniej oceny każdego. Powtórna ocena tego samego wzoru (baseline'y, backtest na żądanie) dopisuje próbę,
-  ale nie zawyża `N`. Generatory (`random`, później `llm`) mają dedupe z całą księgą.
+- Księga prób: `N` dla deflated Sharpe = liczba **różnych** wzorów (fingerprint) ocenionych w **dowolnej**
+  wersji silnika (na tych samych danych to nadal były próby), wariancja z `sr_period` DEV ostatniej oceny
+  każdego - tylko z **bieżącej** wersji (Sharpe'y różnych mechanik nie są porównywalne). Powtórna ocena tego
+  samego wzoru (baseline'y, backtest na żądanie) dopisuje próbę, ale nie zawyża `N`. Generatory (`random`,
+  później `llm`) mają dedupe z księgą bieżącej wersji: wzór oceniony tylko starszym silnikiem dostaje nową
+  ocenę. Historia prób wszystkich wersji zostaje w `quant_trials` do audytu.
+- HOLDOUT przy promocji zapisuje się z `engine_version`. Gdy wzór ma już użyty HOLDOUT (`holdout_checked_at`)
+  z innej wersji silnika niż bieżąca, rejestr nie promuje go automatycznie (powód w `waiting`, decyzja
+  człowieka): nowy HOLDOUT nie byłby już ślepy, a stary pochodzi z innej mechaniki niż DEV.
 - Generatory w F2: `baseline` (17 wzorów ręcznych, w tym 4 względem BTC: `btc_returns`, `resid_returns`), `random` (losowe drzewa z gramatyki, seed), `adhoc`
   (`POST /quant/formulas/backtest`). Przebiegi w `quant_generation_runs` (docelowo tabela modułu generator).
 - Taski `quant_tasks.research_run` i `quant_tasks.formula_backtest` na `analysis_queue` (CPU, jak fit modeli

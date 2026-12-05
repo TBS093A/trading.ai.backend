@@ -38,8 +38,10 @@ class SieveContext:
     settings: BacktestSettings
     thresholds: Thresholds
     seen: Set[str] = field(default_factory=set)        # fingerprinty już ocenione (dedupe)
-    # księga prób: fingerprint -> sr_period DEV (N i wariancja Sharpe'ów do deflated Sharpe)
+    # księga prób bieżącej wersji silnika: fingerprint -> sr_period DEV (wariancja Sharpe'ów do deflated
+    # Sharpe, dedupe); history = fingerprinty ocenione w dowolnej wersji - liczą się do N prób
     ledger: Dict[str, Optional[float]] = field(default_factory=dict)
+    history: Set[str] = field(default_factory=set)
     data_start: int = 0                  # pierwsza chwila z uniwersum o min. MIN_ASSETS kontraktach
     exposures: Optional[ExposureCache] = None           # ekspozycje faktorów - wspólne dla wszystkich kandydatów
 
@@ -120,10 +122,12 @@ def period_metrics(result: BacktestResult, ctx: SieveContext, fingerprint: str,
         sub = result.between(start, end, H)
         out[name] = {**core_metrics(sub, H), "start": start, "end": end}
     dev = result.between(*bounds["dev"], H)
-    # N = różne wzory (ten sam wzór oceniony ponownie nie zawyża N), sam kandydat wliczony
+    # N = różne wzory (ten sam wzór oceniony ponownie nie zawyża N), sam kandydat wliczony, także wzory
+    # ocenione tylko w starszej wersji silnika (na tych samych danych to nadal były próby); wariancja
+    # Sharpe'ów - tylko z bieżącej wersji (różne wersje nie są porównywalne)
     ledger = {**ctx.ledger, fingerprint: out["dev"]["sr_period"]}
     srs = np.asarray([v for v in ledger.values() if v is not None], dtype=float)
-    trials = (len(ledger), float(srs.var(ddof=1)) if len(srs) > 1 else 0.0)
+    trials = (len(set(ledger) | ctx.history), float(srs.var(ddof=1)) if len(srs) > 1 else 0.0)
     out["dev"] = with_deflated_sharpe(out["dev"], dev, trials)
     out["dev"]["breakdown"] = breakdown(dev, H)
     return out
