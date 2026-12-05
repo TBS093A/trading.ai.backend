@@ -72,8 +72,14 @@ class ResearchService:
         if not len(panel.symbols):
             raise NoData("the universe is empty - run the universe rebuild first")
         return SieveContext(inputs=panel, periods=periods, settings=self.settings.backtest,
-                            thresholds=self.settings.thresholds, ledger=dict(await self.repo.ledger()),
+                            thresholds=self.settings.thresholds, **await self._ledgers(),
                             data_start=first_universe_time(panel))
+
+    async def _ledgers(self) -> Dict[str, Any]:
+        """Księga i dedupe tylko z bieżącej wersji silnika (wzór oceniony wyłącznie starszą wersją dostaje
+        nową ocenę); N prób w deflated Sharpe - ze wszystkich wersji. Historia prób zostaje w bazie."""
+        return {"ledger": dict(await self.repo.ledger(ENGINE_VERSION)),
+                "history": set(await self.repo.trial_hashes())}
 
     # ─────────── przebieg ───────────
 
@@ -154,7 +160,7 @@ class ResearchService:
         periods = walk_forward(first, now_ms, self.settings.validation_days, self.settings.holdout_days)
         panel = await self.panels.panel(first, now_ms - HOUR_MS)
         ctx = SieveContext(inputs=panel, periods=periods, settings=self.settings.backtest,
-                           thresholds=self.settings.thresholds, ledger=dict(await self.repo.ledger()),
+                           thresholds=self.settings.thresholds, **await self._ledgers(),
                            data_start=first_universe_time(panel))
         rows = [t for t in rebalance_rows(panel.times, ctx.settings)
                 if periods.dev.start <= panel.times[t] + HOUR_MS < periods.holdout.start]
@@ -176,8 +182,9 @@ class ResearchService:
                 continue
             metrics = period_metrics(result, ctx, compiled.fingerprint, compiled.complexity.warmup)
             hold = result.between(periods.holdout.start, periods.holdout.end, H)
+            # wersja silnika przy HOLDOUT: rejestr nie łączy HOLDOUT jednej wersji z DEV innej
             metrics["holdout"] = {**core_metrics(hold, H), "start": periods.holdout.start,
-                                  "end": periods.holdout.end}
+                                  "end": periods.holdout.end, "engine_version": ENGINE_VERSION}
             correlations = {a: score_correlation(score, s, rows) for a, s in active_scores.items() if a != text}
             finite = [abs(v) for v in correlations.values() if v == v]
             metrics["max_corr_active"] = max(finite) if finite else 0.0
@@ -227,7 +234,7 @@ class ResearchService:
             by_stage[key] = by_stage.get(key, 0) + 1
         ranked = sorted(results, key=lambda r: -(r["metrics"].get("dev", {}).get("sharpe_net") or -1e9))
         return {"candidates": len(results), "validated": by_stage.get("validated", 0), "rejected_at": by_stage,
-                "n_trials": len(ctx.ledger),
+                "n_trials": len(set(ctx.ledger) | ctx.history),
                 "periods": {p.name: p.as_dict() for p in (ctx.periods.dev, ctx.periods.validation)},
                 "results": ranked}
 

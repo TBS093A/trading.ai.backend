@@ -89,7 +89,7 @@ class FakeResearch:
         for text, _ in candidates:
             m = {"dev": {"sharpe_net": 1.5, "deflated_sharpe": 0.99, "rank_ic_mean": 0.03},
                  "validation": {"sharpe_net": 1.0},
-                 "holdout": {"sharpe_net": 0.8, "n_periods": 55},
+                 "holdout": {"sharpe_net": 0.8, "n_periods": 55, "engine_version": 6},
                  "max_corr_active": 0.1, "correlations": {}}
             for key, value in self.overrides.get(text, {}).items():
                 if isinstance(value, dict):
@@ -222,6 +222,23 @@ class TestPromotion(unittest.TestCase):
         report = run(s.promote(NOW + 2 * DAY_MS))
         self.assertEqual(report["promoted"], [1])
         self.assertEqual(run(s.repo.get(1)).metrics["holdout"]["sharpe_net"], 0.8)
+
+    def test_holdout_from_another_engine_is_not_reused(self):
+        """#27: HOLDOUT zapisany w v5 nie wchodzi do decyzji v6 - wzór czeka na człowieka, a ślad użycia
+        HOLDOUT (wynik v5 i holdout_checked_at) zostaje."""
+        research = FakeResearch({"a": {"max_corr_active": 0.95, "holdout": {"engine_version": 5}}})
+        s = service(research)
+        run(s.record_verdict(verdict("a")))
+        run(s.promote(NOW + DAY_MS))                          # czeka (korelacja), HOLDOUT v5 zapamiętany
+        checked = run(s.repo.get(1)).holdout_checked_at
+        self.assertIsNotNone(checked)
+        research.overrides["a"] = {"holdout": {"engine_version": 6, "sharpe_net": 2.0}}   # silnik podbity
+        report = run(s.promote(NOW + 2 * DAY_MS))
+        self.assertEqual(report["promoted"], [])
+        self.assertIn("HOLDOUT already used on engine v5, current engine v6", report["waiting"][0]["reason"])
+        f = run(s.repo.get(1))
+        self.assertEqual((f.status, f.holdout_checked_at), (VALIDATED, checked))
+        self.assertEqual(f.metrics["holdout"]["engine_version"], 5)
 
     def test_correlated_formula_waits(self):
         s = service(FakeResearch({"a": {"max_corr_active": 0.9}}))

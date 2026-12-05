@@ -483,13 +483,49 @@ class TestTracking(unittest.TestCase):
         prev_at, at = int(p.times[24]), int(p.times[47]) + HOUR_MS
         tr = period_tracking({"A": 0.5, "B": -0.5}, p, int(p.times[23]), 47, prev_at, at, 1000.0, 1040.0)
         self.assertAlmostEqual(tr["model_price"], 0.05)
-        settles = int(((p.times + HOUR_MS > prev_at) & (p.times + HOUR_MS <= at)
-                       & ((p.times + HOUR_MS) % (8 * HOUR_MS) == 0)).sum())
-        self.assertAlmostEqual(tr["model_funding"], -(0.5 - 0.5) * 0.001 * settles)   # long i short się znoszą
+        settle = np.flatnonzero((p.times + HOUR_MS > prev_at) & (p.times + HOUR_MS <= at)
+                                & ((p.times + HOUR_MS) % (8 * HOUR_MS) == 0))
+        # ekspozycja w chwili rozliczenia: A po wzroście do 110 waży 1,1 x więcej, B stoi
+        a_rel = (p.fields["close"][settle, 0] / 100.0).sum()
+        self.assertAlmostEqual(tr["model_funding"], -0.5 * 0.001 * a_rel + 0.5 * 0.001 * len(settle))
         self.assertAlmostEqual(tr["realized"], 0.04)
-        self.assertAlmostEqual(tr["diff"], 0.04 - 0.05)
+        self.assertAlmostEqual(tr["diff"], 0.04 - tr["model"])
         long_only = period_tracking({"A": 1.0}, p, int(p.times[23]), 47, prev_at, at, 1000.0, 1000.0)
-        self.assertAlmostEqual(long_only["model_funding"], -0.001 * settles)
+        self.assertAlmostEqual(long_only["model_funding"], -0.001 * a_rel)
+        self.assertLess(long_only["model_funding"], -0.001 * len(settle))      # więcej niż przy stałej wadze
+
+    def test_funding_matches_backtest_and_paper(self):
+        """Ta sama pozycja (stała ilość), zmienna cena, kilka rozliczeń, long i short: backtest, paper
+        i tracking naliczają ten sam funding."""
+        from src.quant.research import run_backtest
+        from src.quant.risk import RiskSettings
+        p = synthetic_panel(days=30, funding=0.0)
+        T, H = len(p.times), 24
+        hours = (p.times // HOUR_MS + 1) % 24
+        settled = np.full((T, len(SYMBOLS)), np.nan)
+        for j in (0, 11):                                            # short (dół rankingu) i long (góra)
+            settled[hours % 8 == 0, j] = np.where(np.arange(T)[hours % 8 == 0] % 3 == 0, 0.002, -0.0007)
+        panel = Panel(p.times, p.symbols, {**p.fields, "funding_settled": settled}, p.universe)
+        score = np.tile(np.arange(len(SYMBOLS), dtype=float), (T, 1))
+        r = run_backtest(score, panel, BacktestSettings(risk=RiskSettings(factors=())))
+        i = 5
+        t = int(np.searchsorted(panel.times, r.times[i])) - 1         # świeca sygnału
+        entry = panel.fields["open"][t + 1]
+        start, end = int(r.times[i]), int(r.times[i]) + H * HOUR_MS
+        self.assertTrue(r.held[i, 11] > 0 > r.held[i, 0])
+        equity = 1000.0
+        positions = {SYMBOLS[j]: Position(SYMBOLS[j], qty=r.held[i, j] * equity / entry[j], avg_price=entry[j])
+                     for j in (0, 11)}
+        paper = ExecutionService._funding(panel, positions, start, end)
+        weights = {SYMBOLS[j]: float(r.held[i, j]) for j in (0, 11)}
+        model = period_tracking(weights, panel, int(panel.times[t]), t + H, start, end, equity, equity)
+        backtest = -sum(r.held[i, j] * np.nansum(settled[t + 1:t + 1 + H, j]
+                                                  * panel.fields["close"][t + 1:t + 1 + H, j] / entry[j])
+                        for j in (0, 11))
+        self.assertAlmostEqual(sum(paper.values()) / equity, backtest, places=12)
+        self.assertAlmostEqual(model["model_funding"], backtest, places=12)
+        # tylko kolumny 0 i 11 mają rozliczenia, więc to cały funding rebalansu w backteście
+        self.assertAlmostEqual(r.funding[i], backtest, places=12)
 
     def test_missing_inputs(self):
         p = self.panel()

@@ -112,6 +112,16 @@ class RegistryService:
                 report["waiting"].append({"id": f.id, "reason": f"evaluation error: {m['error']}"})
                 continue
             first_check = f.holdout_checked_at is None
+            if not first_check:
+                # HOLDOUT już raz użyty: wolno wrócić tylko do wyniku z tej samej wersji silnika, inaczej decyzja
+                # łączyłaby HOLDOUT jednej mechaniki z DEV innej. Nowy HOLDOUT nie jest uczciwy (dane już
+                # widziane), więc automat czeka na decyzję człowieka; zapisany wynik zostaje jako ślad użycia.
+                stored = (f.metrics.get("holdout") or {}).get("engine_version")
+                current = m["holdout"].get("engine_version")
+                if stored != current:
+                    report["waiting"].append({"id": f.id, "reason": f"HOLDOUT already used on engine v{stored}, "
+                                                                   f"current engine v{current}: manual decision"})
+                    continue
             holdout = m["holdout"] if first_check else f.metrics.get("holdout", m["holdout"])
             summary = {k: m["dev"].get(k) for k in PROMOTION_KEYS}
             decision_metrics = {"holdout": {k: holdout.get(k) for k in PROMOTION_KEYS if k in holdout},

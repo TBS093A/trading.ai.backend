@@ -7,7 +7,7 @@ i generatora losowego zapisuje research.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from .abstract_table import AbstractTable
 
@@ -152,12 +152,19 @@ class QuantResearchTable(AbstractTable):
 
     # ─────────── księga prób ───────────
 
-    async def ledger(self) -> Dict[str, Optional[float]]:
+    async def ledger(self, engine_version: Optional[int] = None) -> Dict[str, Optional[float]]:
         rows = await self._fetch(
             """SELECT DISTINCT ON (formula_hash) formula_hash, sr_period FROM quant_trials
             WHERE formula_hash IS NOT NULL AND stage <> 'dedupe'
-            ORDER BY formula_hash, id DESC""")
+              AND ($1::int IS NULL OR engine_version = $1)
+            ORDER BY formula_hash, id DESC""", engine_version)
         return {r["formula_hash"]: r["sr_period"] for r in rows}
+
+    async def trial_hashes(self) -> Set[str]:
+        rows = await self._fetch(
+            """SELECT DISTINCT formula_hash FROM quant_trials
+            WHERE formula_hash IS NOT NULL AND stage <> 'dedupe'""")
+        return {r["formula_hash"] for r in rows}
 
     async def record_trial(self, trial: Dict[str, Any]) -> int:
         values = [trial.get(c) for c in TRIAL_COLUMNS]

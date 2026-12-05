@@ -304,9 +304,13 @@ class ExecutionService:
             j = col.get(sym)
             if j is None or abs(p.qty) <= 1e-12 or not len(rows):
                 continue
+            # cena przy rozliczeniu = close świecy rozliczenia; brak świecy = ostatnie znane close (jak backtest
+            # i tracking), bez żadnego - cena średnia pozycji
             rates = settled[rows, j]
-            marks = panel.fields["close"][rows, j]
-            marks = np.where(np.isnan(marks), p.avg_price, marks)
+            closes = panel.fields["close"][:rows[-1] + 1, j]
+            known = np.where(~np.isnan(closes), np.arange(len(closes)), -1)
+            last = np.maximum.accumulate(known)[rows]
+            marks = np.where(last >= 0, closes[np.maximum(last, 0)], p.avg_price)
             amount = float(-(p.qty * marks * rates).sum())
             if amount:
                 out[sym] = amount

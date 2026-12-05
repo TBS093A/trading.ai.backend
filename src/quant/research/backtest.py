@@ -12,10 +12,12 @@ Dla każdej chwili rebalansu (świeca t zamyka się o rebalance_hour UTC, co reb
 4. kontrakt bez ceny wejścia (luka, delisting): zlecenie niewykonane - nowa pozycja się nie otwiera (zero
    wyniku, fundingu i kosztu), a dotychczasowa zostaje z ekspozycją po dryfie i wyceną od ostatniej ceny;
 5. funding z prawdziwych rozliczeń w czasie trzymania (market_data.settlement_rates: zdarzenia 8 h / 4 h /
-   1 h z danych), od wykonanej ekspozycji; long płaci dodatni funding, short go dostaje.
+   1 h z danych), od ekspozycji w chwili rozliczenia: waga wykonana x close świecy rozliczenia / cena
+   wejścia (stała ilość kontraktu, jak paper; close świecy przybliża cenę rozliczeniową); long płaci dodatni
+   funding, short go dostaje.
 
-Kontrakt bez ceny wyjścia (delisting w trakcie) zamyka się po ostatnim dostępnym close. W trakcie okresu
-ekspozycja do fundingu = waga z chwili wejścia (bez dryfu wewnątrz doby). result.weights = wagi docelowe
+Kontrakt bez ceny wyjścia (delisting w trakcie) zamyka się po ostatnim dostępnym close. Okno metryk
+[start, end): rebalans należy do okna, gdy start <= chwila rebalansu i wyjście < end. result.weights = wagi docelowe
 z chwili rebalansu (tylko dane do świecy sygnału), result.held = wagi wykonane.
 """
 
@@ -37,7 +39,9 @@ from ..risk import ExposureCache, RiskSettings
 # 5: okna metryk po chwili wyjścia (rebalans przecinający granicę nie należy do żadnego okna); obrót i koszt
 #    od pozycji po dryfie cen; brak ceny wejścia nie otwiera pozycji (zero fundingu), zostawia dotychczasową;
 #    funding z prawdziwych rozliczeń (interwał z danych) od wykonanej ekspozycji.
-ENGINE_VERSION = 5
+# 6: koniec okna wyłączny także dla wyjścia (wyjście w chwili end = pierwsza cena następnego okna); funding
+#    od ekspozycji w chwili rozliczenia (waga x cena rozliczenia / cena wejścia) - jak paper (ilość x cena).
+ENGINE_VERSION = 6
 HOUR_MS = 3_600_000
 DECAY_HORIZONS = (4, 24, 72, 168)
 
@@ -91,12 +95,13 @@ class BacktestResult:
         )
 
     def between(self, start: int, end: int, hold_hours: int) -> "BacktestResult":
-        """Rebalanse, których cały wynik leży w oknie: start <= chwila rebalansu i wyjście (chwila + hold_hours)
-        <= end. Rebalans otwarty przed granicą i zamknięty za nią nie należy do żadnego z sąsiednich okien -
-        inaczej ostatni dzień DEV / VALIDATION liczyłby się cenami z następnego okresu (z HOLDOUT włącznie).
-        IC dla dłuższych horyzontów (decay): obserwacja po end -> NaN."""
-        sub = self.select((self.times >= start) & (self.times + hold_hours * HOUR_MS <= end))
-        sub.decay = {h: np.where(sub.times + h * HOUR_MS <= end, v, np.nan) for h, v in sub.decay.items()}
+        """Rebalanse, których cały wynik leży w oknie [start, end): start <= chwila rebalansu i wyjście
+        (chwila + hold_hours) < end. Cena wyjścia to open świecy o chwili wyjścia, więc wyjście równe end
+        byłoby wycenione pierwszą ceną następnego okna. Rebalans otwarty przed granicą i zamknięty na niej lub
+        za nią nie należy do żadnego z sąsiednich okien. IC dla dłuższych horyzontów (decay): obserwacja
+        w chwili end lub później -> NaN."""
+        sub = self.select((self.times >= start) & (self.times + hold_hours * HOUR_MS < end))
+        sub.decay = {h: np.where(sub.times + h * HOUR_MS < end, v, np.nan) for h, v in sub.decay.items()}
         return sub
 
     def __len__(self) -> int:
@@ -146,6 +151,21 @@ def _exit_prices(open_: np.ndarray, close: np.ndarray, entry_row: int, exit_row:
                 last[j] = window[valid[-1], j]
         exit_price[missing] = last
     return exit_price
+
+
+def _relative_prices(close: np.ndarray, mark: np.ndarray, start: int, stop: int) -> np.ndarray:
+    """[stop - start, N]: close świecy (= cena przy rozliczeniu na jej zamknięciu) / cena wejścia. Brak świecy
+    = ostatnia znana cena w okresie (na starcie cena wejścia); bez ceny wejścia 0 (brak pozycji)."""
+    prices = close[start:stop].copy()
+    last = mark.copy()
+    for k in range(prices.shape[0]):
+        row = prices[k]
+        missing = np.isnan(row)
+        row[missing] = last[missing]
+        last = row
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rel = prices / mark
+    return np.nan_to_num(rel)
 
 
 def _last_price(close: np.ndarray, t: int) -> np.ndarray:
@@ -202,7 +222,9 @@ def run_backtest(score: np.ndarray, inputs, settings: BacktestSettings = Backtes
         mark = np.where(tradable, entry, _last_price(close, t))
         held_ret = np.nan_to_num(exit_price / mark - 1.0)
         held = np.where(np.isnan(mark) & ~tradable, 0.0, held)          # nigdy nie wycenione - brak pozycji
-        fund = rates[entry_row:exit_row].sum(axis=0)                     # rozliczenia w czasie trzymania
+        # rozliczenia w czasie trzymania od ekspozycji w chwili rozliczenia: stała ilość kontraktu, więc
+        # ekspozycja = waga x cena rozliczenia / cena wejścia (jak paper: ilość x cena przy rozliczeniu)
+        fund = (rates[entry_row:exit_row] * _relative_prices(close, mark, entry_row, exit_row)).sum(axis=0)
 
         gross = float(np.sum(held * held_ret))
         fund_pnl = float(-np.sum(held * fund))
