@@ -10,7 +10,7 @@ tylko werdykt przeszedł / nie przeszedł - nigdy liczby (sekcja 7 projektu).
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -150,10 +150,15 @@ class ResearchService:
 
     # ─────────── promocja (F3): HOLDOUT, deflated Sharpe z bieżącym N, korelacja z aktywnymi ───────────
 
+    engine_version = ENGINE_VERSION
+
     async def promotion_metrics(self, candidates: Sequence[Tuple[str, Optional[int]]], actives: Sequence[str],
-                                now_ms: int) -> Dict[str, Dict[str, Any]]:
+                                now_ms: int, holdout_for: Optional[Collection[str]] = None
+                                ) -> Dict[str, Dict[str, Any]]:
         """candidates = [(wzór, trial_id ostatniej oceny)] -> metryki DEV, VALIDATION, HOLDOUT i max_corr_active.
-        Jedyne miejsce, które ładuje dane HOLDOUT; wynik HOLDOUT zapisuje się jako backtest okresu 'holdout'."""
+        Jedyne miejsce, które ładuje dane HOLDOUT; wynik HOLDOUT zapisuje się jako backtest okresu 'holdout'.
+        holdout_for = wzory, którym wolno policzyć i zapisać HOLDOUT (pierwsze użycie); None = wszystkie.
+        Reszta dostaje tylko DEV / VALIDATION i korelacje - rejestr decyduje z zapisanego HOLDOUT."""
         first = await self.panels.first_bar_time()
         if first is None:
             raise NoData("no market data yet")
@@ -181,21 +186,23 @@ class ResearchService:
                 out[text] = {"error": str(e)}
                 continue
             metrics = period_metrics(result, ctx, compiled.fingerprint, compiled.complexity.warmup)
-            hold = result.between(periods.holdout.start, periods.holdout.end, H)
-            # wersja silnika przy HOLDOUT: rejestr nie łączy HOLDOUT jednej wersji z DEV innej
-            metrics["holdout"] = {**core_metrics(hold, H), "start": periods.holdout.start,
-                                  "end": periods.holdout.end, "engine_version": ENGINE_VERSION}
             correlations = {a: score_correlation(score, s, rows) for a, s in active_scores.items() if a != text}
             finite = [abs(v) for v in correlations.values() if v == v]
             metrics["max_corr_active"] = max(finite) if finite else 0.0
             metrics["correlations"] = {a: (v if v == v else None) for a, v in correlations.items()}
+            out[text] = metrics
+            if holdout_for is not None and text not in holdout_for:
+                continue
+            hold = result.between(periods.holdout.start, periods.holdout.end, H)
+            # wersja silnika przy HOLDOUT: rejestr nie łączy HOLDOUT jednej wersji z DEV innej
+            metrics["holdout"] = {**core_metrics(hold, H), "start": periods.holdout.start,
+                                  "end": periods.holdout.end, "engine_version": ENGINE_VERSION}
             if trial_id is not None:
                 await self.repo.save_backtests([{
                     "formula_hash": compiled.fingerprint, "trial_id": trial_id, "period": "holdout",
                     "start_time": periods.holdout.start, "end_time": periods.holdout.end,
                     "metrics": metrics["holdout"], "equity": equity_curve(hold.times, hold.net),
                     "engine_version": ENGINE_VERSION, "created_at": now_ms}])
-            out[text] = metrics
         return out
 
     # ─────────── zapis i raport ───────────

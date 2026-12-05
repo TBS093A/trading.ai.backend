@@ -1,6 +1,6 @@
 """Porty modułu registry (adaptery: tabele Postgres, research.ResearchService, atrapy w testach)."""
 
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from .domain import Formula
 
@@ -34,5 +34,11 @@ class RegistryRepository(Protocol):
 
 
 class PromotionResearch(Protocol):
+    engine_version: int                  # bieżąca wersja silnika backtestu (HOLDOUT innej wersji nie wraca)
+
     async def promotion_metrics(self, candidates: Sequence[Tuple[str, Optional[int]]], actives: Sequence[str],
-                                now_ms: int) -> Dict[str, Dict[str, Any]]: ...
+                                now_ms: int, holdout_for: Optional[Collection[str]] = None
+                                ) -> Dict[str, Dict[str, Any]]:
+        """Metryki DEV, korelacje z aktywnymi i HOLDOUT. holdout_for = wzory, dla których wolno policzyć
+        (i zapisać) HOLDOUT; None = wszystkie. Pozostali dostają tylko DEV i korelacje."""
+        ...

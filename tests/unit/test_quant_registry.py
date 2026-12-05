@@ -79,12 +79,16 @@ class MemoryRegistryRepo:
 class FakeResearch:
     """Metryki promocji per wzór; domyślnie wszystko przechodzi."""
 
+    engine_version = 6
+
     def __init__(self, overrides=None):
         self.overrides = overrides or {}
         self.calls = []
+        self.holdout_calls = []
 
-    async def promotion_metrics(self, candidates, actives, now_ms):
+    async def promotion_metrics(self, candidates, actives, now_ms, holdout_for=None):
         self.calls.append((list(candidates), list(actives)))
+        self.holdout_calls.append(None if holdout_for is None else set(holdout_for))
         out = {}
         for text, _ in candidates:
             m = {"dev": {"sharpe_net": 1.5, "deflated_sharpe": 0.99, "rank_ic_mean": 0.03},
@@ -233,12 +237,22 @@ class TestPromotion(unittest.TestCase):
         checked = run(s.repo.get(1)).holdout_checked_at
         self.assertIsNotNone(checked)
         research.overrides["a"] = {"holdout": {"engine_version": 6, "sharpe_net": 2.0}}   # silnik podbity
-        report = run(s.promote(NOW + 2 * DAY_MS))
-        self.assertEqual(report["promoted"], [])
-        self.assertIn("HOLDOUT already used on engine v5, current engine v6", report["waiting"][0]["reason"])
+        for day in (2, 3):
+            report = run(s.promote(NOW + day * DAY_MS))
+            self.assertEqual(report["promoted"], [])
+            self.assertIn("HOLDOUT already used on engine v5, current engine v6", report["waiting"][0]["reason"])
+        self.assertEqual(len(research.calls), 1)          # #36: zablokowany wzór nie trafia do researchu
         f = run(s.repo.get(1))
         self.assertEqual((f.status, f.holdout_checked_at), (VALIDATED, checked))
         self.assertEqual(f.metrics["holdout"]["engine_version"], 5)
+
+    def test_holdout_requested_only_on_first_use(self):
+        research = FakeResearch({"a": {"max_corr_active": 0.95}})
+        s = service(research)
+        run(s.record_verdict(verdict("a")))
+        run(s.promote(NOW + DAY_MS))
+        run(s.promote(NOW + 2 * DAY_MS))
+        self.assertEqual(research.holdout_calls, [{"a"}, set()])   # druga próba: tylko DEV i korelacje
 
     def test_correlated_formula_waits(self):
         s = service(FakeResearch({"a": {"max_corr_active": 0.9}}))
@@ -316,6 +330,25 @@ class TestResearchToRegistry(unittest.TestCase):
         self.assertIn("holdout", {b["period"] for b in research.repo.backtests_})
         _, end = research.panels.requested
         self.assertEqual(end, self.now - 3_600_000)                              # promocja widzi HOLDOUT
+
+    def test_used_holdout_is_never_recomputed(self):
+        """#36: HOLDOUT innej wersji silnika - czeka bez nowego zapisu HOLDOUT; ta sama wersja - decyzja
+        z zapisanego wyniku, też bez nowego zapisu; pierwsze użycie - jeden zapis."""
+        research, registry = self.make()
+        run(research.backtest_formula("rank(trades)", self.now, generator="manual"))
+        holdouts = lambda: [b for b in research.repo.backtests_ if b["period"] == "holdout"]   # noqa: E731
+        f = registry.repo.rows[1]                                                # wiersz w repo (nie kopia)
+        f.holdout_checked_at = self.now - 86_400_000
+        f.metrics = {**f.metrics, "holdout": {"sharpe_net": 1.0, "engine_version": research.engine_version - 1}}
+        for _ in range(2):
+            report = run(registry.promote(self.now))
+            self.assertIn("manual decision", report["waiting"][0]["reason"])
+        self.assertEqual(holdouts(), [])
+        f.metrics["holdout"]["engine_version"] = research.engine_version         # ta sama wersja
+        report = run(registry.promote(self.now))
+        self.assertEqual(report["promoted"], [1])                                # decyzja z zapisanego HOLDOUT
+        self.assertEqual(holdouts(), [])
+        self.assertEqual(run(registry.repo.get(1)).metrics["holdout"]["sharpe_net"], 1.0)
 
 
 def _pair(panels, repo, research_cls, settings_cls):

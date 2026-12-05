@@ -29,7 +29,8 @@ from .market_data.adapters.data_vision import DataVisionHistory, archive_panel, 
 from .market_data.universe import month_start, next_month_start
 from .research import ENGINE_VERSION, ResearchSettings, hand_written, random_candidates
 from .research.backtest import HOUR_MS
-from .research.offline import NotEnoughHistory, evaluate_all, offline_context, stage_counts
+from .research.offline import (NotEnoughHistory, batch_deflated_sharpe, evaluate_all, offline_context,
+                               stage_counts)
 from .research.protocol import Periods, walk_forward
 from .research.sieve import SieveContext
 
@@ -43,7 +44,7 @@ CANDIDATES = (
     "SANDUSDT", "GALAUSDT", "LDOUSDT", "HBARUSDT", "TONUSDT",
 )
 METRIC_KEYS = ("rank_ic_mean", "icir", "sharpe_net", "max_drawdown", "turnover", "coverage", "n_periods",
-               "deflated_sharpe")
+               "deflated_sharpe", "n_trials")
 
 
 def _iso(ms: int) -> str:
@@ -93,6 +94,11 @@ def periods_section(w: Window) -> Dict[str, Any]:
             "holdout_hidden_from": _iso(p.holdout.start)}
 
 
+def dsr_section(n_trials: int) -> Dict[str, Any]:
+    return {"n_trials": n_trials,
+            "scope": "distinct formulas evaluated in this run (the whole batch, order-independent); no database"}
+
+
 def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[str] = CANDIDATES,
                     months: int = 18, random_n: int = 30, seed: int = 42,
                     settings: ResearchSettings = ResearchSettings(),
@@ -102,6 +108,7 @@ def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[s
 
     baselines = evaluate_all(hand_written(), ctx, dedupe=False)
     randoms = evaluate_all(random_candidates(random_n, seed=seed), ctx, dedupe=True)
+    n_trials = batch_deflated_sharpe(baselines + randoms, ctx)      # DSR niezależny od kolejności wzorów
     rows = []
     for generator, results in (("baseline", baselines), ("random", randoms)):
         for r in results:
@@ -123,6 +130,7 @@ def research_report(history: DataVisionHistory, now_ms: int, symbols: Sequence[s
                      "fee": settings.fee, "slippage": settings.slippage, "neutralize": list(settings.neutralize),
                      "thresholds": settings.thresholds.__dict__, "random": random_n, "seed": seed},
         "summary": {"baseline": stage_counts(baselines), "random": stage_counts(randoms)},
+        "deflated_sharpe": dsr_section(n_trials),
         "results": rows,
     }
 

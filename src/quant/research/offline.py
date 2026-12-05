@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .backtest import HOUR_MS
+from .metrics import with_deflated_sharpe
 from .protocol import Periods, walk_forward
 from .settings import ResearchSettings
 from .sieve import Candidate, DedupeStage, Sieve, SieveContext, Verdict, default_stages, first_universe_time
@@ -63,6 +64,23 @@ def evaluate_all(named: Sequence[Tuple[str, str]], ctx: SieveContext, dedupe: bo
         c = Candidate(formula=formula, hypothesis=name)
         out.append(Evaluated(name, c, sieve.evaluate(c, ctx)))
     return out
+
+
+def batch_deflated_sharpe(results: Sequence[Evaluated], ctx: SieveContext) -> int:
+    """Deflated Sharpe wszystkich wzorów przebiegu od nowa, z jednego wspólnego zbioru prób: różne
+    fingerprinty ocenione w tym kontekście (cała paczka) + ctx.history. Sito liczy DSR w trakcie, więc
+    pierwszy wzór widziałby tylko siebie, a ostatni całą paczkę - wynik zależałby od kolejności wejścia.
+    Werdykty się nie zmieniają (progi sita nie używają DSR). Zwraca N prób."""
+    srs = np.asarray([v for v in ctx.ledger.values() if v is not None], dtype=float)
+    trials = (len(set(ctx.ledger) | ctx.history), float(srs.var(ddof=1)) if len(srs) > 1 else 0.0)
+    H = ctx.settings.rebalance_hours
+    for r in results:
+        c = r.candidate
+        dev = c.metrics.get("dev")
+        if c.result is None or not dev or "start" not in dev:
+            continue
+        c.metrics["dev"] = with_deflated_sharpe(dev, c.result.between(dev["start"], dev["end"], H), trials)
+    return trials[0]
 
 
 def stage_counts(results: Sequence[Evaluated]) -> Dict[str, int]:

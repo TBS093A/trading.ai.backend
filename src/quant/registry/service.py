@@ -101,9 +101,26 @@ class RegistryService:
         if not candidates:
             return report
         candidates.sort(key=lambda f: (-(f.score if f.score is not None else float("-inf")), f.id))
+        # HOLDOUT już raz użyty: wolno wrócić tylko do wyniku z tej samej wersji silnika, inaczej decyzja
+        # łączyłaby HOLDOUT jednej mechaniki z DEV innej. Nowy HOLDOUT nie jest uczciwy (dane już widziane),
+        # więc automat czeka na człowieka - zanim cokolwiek policzy i zapisze; zapisany wynik zostaje jako ślad.
+        current = self.research.engine_version
+        ready = []
+        for f in candidates:
+            stored = (f.metrics.get("holdout") or {}).get("engine_version")
+            if f.holdout_checked_at is not None and stored != current:
+                report["waiting"].append({"id": f.id, "reason": f"HOLDOUT already used on engine v{stored}, "
+                                                               f"current engine v{current}: manual decision"})
+            else:
+                ready.append(f)
+        candidates = ready
+        if not candidates:
+            return report
         actives = await self.repo.list(list(ACTIVE), 1000, 0)
-        metrics = await self.research.promotion_metrics([(f.formula, f.last_trial_id) for f in candidates],
-                                                        [a.formula for a in actives], now_ms)
+        # HOLDOUT liczony (i zapisywany) tylko przy pierwszym użyciu; ponowna próba bierze zapisany wynik
+        metrics = await self.research.promotion_metrics(
+            [(f.formula, f.last_trial_id) for f in candidates], [a.formula for a in actives], now_ms,
+            holdout_for={f.formula for f in candidates if f.holdout_checked_at is None})
         last_swap = await self.repo.last_event_at("replaced")
         promoted = 0
         for f in candidates:
@@ -112,17 +129,7 @@ class RegistryService:
                 report["waiting"].append({"id": f.id, "reason": f"evaluation error: {m['error']}"})
                 continue
             first_check = f.holdout_checked_at is None
-            if not first_check:
-                # HOLDOUT już raz użyty: wolno wrócić tylko do wyniku z tej samej wersji silnika, inaczej decyzja
-                # łączyłaby HOLDOUT jednej mechaniki z DEV innej. Nowy HOLDOUT nie jest uczciwy (dane już
-                # widziane), więc automat czeka na decyzję człowieka; zapisany wynik zostaje jako ślad użycia.
-                stored = (f.metrics.get("holdout") or {}).get("engine_version")
-                current = m["holdout"].get("engine_version")
-                if stored != current:
-                    report["waiting"].append({"id": f.id, "reason": f"HOLDOUT already used on engine v{stored}, "
-                                                                   f"current engine v{current}: manual decision"})
-                    continue
-            holdout = m["holdout"] if first_check else f.metrics.get("holdout", m["holdout"])
+            holdout = m["holdout"] if first_check else f.metrics["holdout"]
             summary = {k: m["dev"].get(k) for k in PROMOTION_KEYS}
             decision_metrics = {"holdout": {k: holdout.get(k) for k in PROMOTION_KEYS if k in holdout},
                                 "dev": summary, "max_corr_active": m["max_corr_active"],
