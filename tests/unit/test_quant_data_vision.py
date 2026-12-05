@@ -156,6 +156,11 @@ class TestNightlyReport(unittest.TestCase):
         self.assertEqual(max(loaded), "2020-12")
         self.assertEqual(sum(report["summary"]["baseline"].values()), 17)
         self.assertEqual(sum(report["summary"]["random"].values()), 4)
+        # DSR całej paczki z jednego zbioru prób (#35): każdy oceniony wzór ma to samo N
+        n = report["deflated_sharpe"]["n_trials"]
+        self.assertGreaterEqual(n, 17)
+        self.assertEqual({r["dev"]["n_trials"] for r in report["results"] if r["dev"] and "n_trials" in r["dev"]},
+                         {n})
         # snapshoty 2020-04 .. 2020-12 (pierwszy miesiąc to okno rankingu, panel kończy się przed HOLDOUT)
         self.assertEqual(list(report["universe"]), [f"2020-{m:02d}" for m in range(4, 13)])
         dev_end = report["periods"]["dev"][1]

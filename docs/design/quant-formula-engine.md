@@ -371,8 +371,14 @@ przyda się dopiero przy setkach.
   później `llm`) mają dedupe z księgą bieżącej wersji: wzór oceniony tylko starszym silnikiem dostaje nową
   ocenę. Historia prób wszystkich wersji zostaje w `quant_trials` do audytu.
 - HOLDOUT przy promocji zapisuje się z `engine_version`. Gdy wzór ma już użyty HOLDOUT (`holdout_checked_at`)
-  z innej wersji silnika niż bieżąca, rejestr nie promuje go automatycznie (powód w `waiting`, decyzja
-  człowieka): nowy HOLDOUT nie byłby już ślepy, a stary pochodzi z innej mechaniki niż DEV.
+  z innej (albo nieznanej) wersji silnika niż bieżąca, rejestr nie promuje go automatycznie (powód
+  w `waiting`, decyzja człowieka): nowy HOLDOUT nie byłby już ślepy, a stary pochodzi z innej mechaniki niż
+  DEV. Sprawdza to **przed** wywołaniem researchu, więc taki wzór nie ładuje ani nie zapisuje HOLDOUT. HOLDOUT
+  liczy się i zapisuje tylko przy pierwszym użyciu (`promotion_metrics(..., holdout_for=...)`); ponowna próba
+  w tej samej wersji przelicza DEV i korelacje, a decyduje z zapisanego HOLDOUT.
+- Raporty offline (nocny, eksperyment) liczą deflated Sharpe po ocenie całej paczki, z jednego zbioru prób
+  (`offline.batch_deflated_sharpe`) - wynik nie zależy od kolejności wzorów; `report.json` podaje N prób.
+  Produkcyjne sito liczy go w trakcie, bo księga rośnie między przebiegami.
 - Generatory w F2: `baseline` (17 wzorów ręcznych, w tym 4 względem BTC: `btc_returns`, `resid_returns`), `random` (losowe drzewa z gramatyki, seed), `adhoc`
   (`POST /quant/formulas/backtest`). Przebiegi w `quant_generation_runs` (docelowo tabela modułu generator).
 - Taski `quant_tasks.research_run` i `quant_tasks.formula_backtest` na `analysis_queue` (CPU, jak fit modeli

@@ -29,9 +29,9 @@ import numpy as np
 
 from .market_data import MarketDataSettings
 from .market_data.adapters.data_vision import DataVisionHistory
-from .nightly import CANDIDATES, _brief, _fmt, _iso, data_section, periods_section, research_window
+from .nightly import CANDIDATES, _brief, _fmt, _iso, data_section, dsr_section, periods_section, research_window
 from .research import ENGINE_VERSION, ResearchSettings, hand_written
-from .research.offline import Evaluated, evaluate_all
+from .research.offline import Evaluated, batch_deflated_sharpe, evaluate_all
 
 SERIES_COLUMNS = ("name", "fingerprint", "period", "time", "gross", "funding", "cost", "net", "turnover",
                   "equity")
@@ -97,6 +97,7 @@ def experiment_report(history: DataVisionHistory, now_ms: int, formulas: Sequenc
 
     named = list(formulas) + (list(hand_written()) if baselines else [])
     results = evaluate_all(named, w.ctx, dedupe=False)
+    n_trials = batch_deflated_sharpe(results, w.ctx)                # DSR niezależny od kolejności wzorów
     rows, series = [], []
     for i, r in enumerate(results):
         c = r.candidate
@@ -114,6 +115,7 @@ def experiment_report(history: DataVisionHistory, now_ms: int, formulas: Sequenc
                      "fee": settings.fee, "slippage": settings.slippage, "neutralize": list(settings.neutralize),
                      "validation_days": settings.validation_days, "holdout_days": settings.holdout_days,
                      "thresholds": settings.thresholds.__dict__},
+        "deflated_sharpe": dsr_section(n_trials),
         "results": rows,
     }
     return report, series
@@ -122,7 +124,7 @@ def experiment_report(history: DataVisionHistory, now_ms: int, formulas: Sequenc
 def _metrics(m: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     brief = _brief(m)
     if brief is not None:
-        for k in ("annual_return", "cost_annual", "funding_annual", "sharpe_gross"):
+        for k in ("annual_return", "cost_annual", "funding_annual", "sharpe_gross", "n_trials"):
             if k in m:
                 brief[k] = m[k]
     return brief
@@ -135,7 +137,9 @@ def markdown(report: Dict[str, Any]) -> str:
         f"Engine v{report['engine_version']}, Binance Data Vision {d['first_month']} – {d['last_month']}, "
         f"fee {s['fee']:.4%}, slippage {s['slippage']:.4%} per unit of turnover.",
         f"DEV {p['dev'][0]} – {p['dev'][1]}, VALIDATION {p['validation'][0]} – {p['validation'][1]}; "
-        f"HOLDOUT from {p['holdout_hidden_from']} is not loaded (promotion only).", "",
+        f"HOLDOUT from {p['holdout_hidden_from']} is not loaded (promotion only).",
+        f"Deflated Sharpe counts the {report['deflated_sharpe']['n_trials']} distinct formulas of this run "
+        "(order-independent).", "",
         "| Formula | DEV net/yr | DEV Sharpe | DEV DSR | DEV max DD | VAL net/yr | VAL Sharpe | VAL max DD "
         "| Turnover | Coverage | Verdict |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",

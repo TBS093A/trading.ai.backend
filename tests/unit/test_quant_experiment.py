@@ -92,6 +92,27 @@ class TestExperiment(unittest.TestCase):
             with path.open(encoding="utf-8") as f:
                 self.assertEqual(len(list(csv.DictReader(f))), len(series))
 
+    def test_deflated_sharpe_does_not_depend_on_order(self):
+        """#35: ta sama paczka w odwrotnej kolejności - ten sam DSR i N per fingerprint; powtórzony wzór
+        nie zwiększa N. PnL i werdykty bez zmian."""
+        batch = [(MOMENTUM, MOMENTUM), ("reversal", "-rank(ts_sum(returns, 24))"), ("volume", "rank(volume)")]
+        _, forward, _ = self.run_experiment(batch, months=13)
+        _, backward, _ = self.run_experiment(batch[::-1] + [batch[0]], months=13)     # odwrotnie + powtórka
+        self.assertEqual(forward["deflated_sharpe"]["n_trials"], 3)
+        self.assertEqual(backward["deflated_sharpe"]["n_trials"], 3)
+        by_fp = lambda rep: {r["fingerprint"]: r for r in rep["results"]}   # noqa: E731
+        f, b = by_fp(forward), by_fp(backward)
+        self.assertEqual(set(f), set(b))
+        for fp, row in f.items():
+            self.assertEqual(row["dev"]["n_trials"], 3)
+            self.assertEqual(b[fp]["dev"]["n_trials"], 3)
+            self.assertAlmostEqual(row["dev"]["deflated_sharpe"], b[fp]["dev"]["deflated_sharpe"], places=12)
+            self.assertEqual(row["dev"]["sharpe_net"], b[fp]["dev"]["sharpe_net"])
+            self.assertEqual((row["outcome"], row["stage"]), (b[fp]["outcome"], b[fp]["stage"]))
+        repeated = [r for r in backward["results"] if r["formula"] == MOMENTUM]
+        self.assertEqual(len(repeated), 2)
+        self.assertEqual(repeated[0]["dev"], repeated[1]["dev"])
+
     def test_end_month_and_baselines(self):
         _, report, _ = self.run_experiment([(MOMENTUM, MOMENTUM)], months=12, end_month=parse_month("2021-02"),
                                            baselines=True)
